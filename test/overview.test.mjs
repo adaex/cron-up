@@ -66,9 +66,11 @@ test('empty world renders cleanly', async (t) => {
   assert.ok(out.includes('任务：暂无'));
   assert.ok(out.includes('预热会话：无'));
   assert.ok(out.includes('常用命令'));
-  assert.ok(out.includes('列出所有扫描工作区的任务时间、模型配置与预热状态'));
+  assert.ok(out.includes('列出所有扫描工作区的任务时间、执行器与投递状态'));
   assert.ok(out.includes('模型：工作区 .claude/cron-up.json'));
-  assert.ok(out.includes('只影响之后新启动的预热会话'));
+  assert.ok(out.includes('执行器：工作区 .claude/cron-up.json'));
+  assert.ok(out.includes('默认 claude，可选 codex'));
+  assert.ok(out.includes('只影响之后新启动的 Claude 或 Codex 会话'));
   assert.ok(out.indexOf('常用命令') < out.indexOf('模型：工作区'));
 });
 
@@ -131,6 +133,48 @@ test('wanted task without a warm entry is an alert', async (t) => {
   assert.ok(out.includes('任务 00000001 即将执行（或错过待补执行）'));
   assert.ok(out.includes('下轮巡检会自动启动预热'));
   assert.ok(!out.includes('近期已失败'));
+});
+
+test('Codex workspace shows its own session and never asks for Claude warmup', async (t) => {
+  const s = await setup(t);
+  const ws = path.join(s.tmp, 'codex-ws');
+  fs.mkdirSync(ws, { recursive: true });
+  writeJson(path.join(ws, '.claude', 'cron-up.json'), { executor: 'codex' });
+  s.deps.discover = () => [[ws, 'x']];
+  const out = await s.render([soonOneshot()], {
+    [ws]: { '00000001': {
+      executor: 'codex', pid: process.pid, procStart: 'self-start',
+      startedAt: Math.floor(Date.now() / 1000), deliveredSlot: Date.now(),
+    } },
+  });
+  assert.ok(out.includes('Codex 会话：1 个'), out);
+  assert.ok(!out.includes('下轮巡检会自动启动预热'), out);
+  assert.ok(!out.includes('预热会话：1 个'), out);
+
+  const pending = await s.render([soonOneshot()], {
+    [ws]: { '00000001': {
+      executor: 'codex', pid: null, pendingSlot: Date.now(), fails: 2,
+    } },
+  });
+  assert.ok(pending.includes('Codex 终端投递尚未完成'), pending);
+  assert.ok(pending.includes('近期已失败 2 次'), pending);
+
+  const waiting = await s.render([soonOneshot()], {
+    [ws]: { '00000001': {
+      executor: 'codex', pid: null, pendingSlot: Date.now(), fails: 0,
+    } },
+  });
+  assert.ok(waiting.includes('Codex 终端投递尚未完成'), waiting,
+    '停止失败留下的待投状态也要进入总览告警');
+
+  const cooling = await s.render([soonOneshot()], {
+    [ws]: { '00000001': {
+      executor: 'codex', pid: null, pendingSlot: Date.now(), fails: 3,
+      cooldownUntil: Math.floor(Date.now() / 1000) + 900,
+    } },
+  });
+  assert.ok(cooling.includes('Codex 会话：无（冷却 1 个）'), cooling);
+  assert.ok(!cooling.includes('预热会话：无（冷却 1 个）'), cooling);
 });
 
 test('wanted task with live creator session is not an alert', async (t) => {
@@ -216,8 +260,8 @@ test('invalid workspace model config blocks the generic auto-start promise', asy
   writeJson(path.join(ws, '.claude', 'cron-up.json'), { model: '' });
   s.deps.discover = () => [[ws, 'x']];
   const out = await s.render([soonOneshot()]);
-  assert.ok(out.includes('工作区模型配置无效'));
-  assert.ok(out.includes('修复前不会启动新的预热会话'));
+  assert.ok(out.includes('工作区配置无效'));
+  assert.ok(out.includes('修复前不会启动新的会话'));
   assert.ok(!out.includes('下轮巡检会自动启动预热'));
 });
 

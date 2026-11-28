@@ -254,6 +254,7 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
         herdr: 't7', herdrTaskId: '554e2879',
         herdrActivity: 'hash',
         herdrActivityAt: '99', sig: 'stable-task-signature',
+        executor: 'codex', pendingSlot: '1000', deliveredSlot: 2000,
       },
     },
     '/b': {
@@ -264,6 +265,7 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
         sessionId: '', procStart: '', notified: 'yes',
         herdr: '', herdrTaskId: [], sig: '',
         herdrActivity: [], herdrActivityAt: 'bad',
+        executor: 'claude', pendingSlot: true, deliveredSlot: 'bad',
       },
     },
   }));
@@ -283,6 +285,9 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
   assert.equal(a.sig, 'stable-task-signature');
   assert.equal(a.herdrActivity, 'hash');
   assert.equal(a.herdrActivityAt, 99);
+  assert.equal(a.executor, 'codex');
+  assert.equal(a.pendingSlot, 1000);
+  assert.equal(a.deliveredSlot, 2000);
   assert.equal(a.ws, '/a');
   assert.equal(a.taskId, '00000002');
   const b = st['/b']['00000003'];
@@ -298,6 +303,9 @@ test('nested state: fields are sanitised and ws/taskId forced from keys', (t) =>
   assert.equal('sig' in b, false);
   assert.equal('herdrActivity' in b, false);
   assert.equal('herdrActivityAt' in b, false);
+  assert.equal('executor' in b, false);
+  assert.equal('pendingSlot' in b, false);
+  assert.equal('deliveredSlot' in b, false);
   assert.equal(b.ws, '/b');
   assert.equal(b.taskId, '00000003');
 });

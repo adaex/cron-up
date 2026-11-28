@@ -124,6 +124,14 @@ export function taskView(task, now, leadMs) {
   };
 }
 
+// 已投落点是否覆盖当前展示落点。一次性任务已错过时没有下一落点，唯一
+// 投递记录仍然有效；周期任务展示下一落点时，不沿用上一周期的已投状态。
+export function codexDeliveryCovers(ent, slot) {
+  return ent?.executor === 'codex'
+    && Number.isSafeInteger(ent.deliveredSlot)
+    && (!slot || ent.deliveredSlot >= slot.getTime());
+}
+
 // 两位数字补零：时间戳格式的公共零件，巡检日志的时间戳（patrol 的 log）
 // 也复用。
 export function pad2(n) {

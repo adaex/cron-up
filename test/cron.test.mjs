@@ -13,6 +13,7 @@ import {
   wantedWithin,
   taskIdHash,
   displaySlot,
+  codexDeliverySlot,
 } from '../src/cron.mjs';
 import { taskView } from '../src/display.mjs';
 import { DISPLAY_SEARCH_DAYS } from '../src/constants.mjs';
@@ -461,4 +462,42 @@ test('tail window survives multi-year slot gaps (Feb 29)', () => {
   assert.equal(slotOf(task, after), null);
   const nextYear = new Date(2029, 1, 28, 9, 15, 0);
   assert.equal(taskWanted(task, nextYear, 0), false);
+});
+
+test('Codex recurring delivery accepts only the latest slot newly reached by this patrol', () => {
+  const task = { cron: '*/5 * * * *', recurring: true };
+  const previous = new Date(2026, 8, 20, 15, 45, 30);
+  const now = new Date(2026, 8, 20, 15, 52, 20);
+  assert.equal(codexDeliverySlot(task, now, previous)?.getTime(),
+    new Date(2026, 8, 20, 15, 50).getTime());
+  assert.equal(codexDeliverySlot(task,
+    new Date(2026, 8, 20, 15, 49, 20),
+    new Date(2026, 8, 20, 15, 46, 30)), null);
+  // 漏过多轮时只返回最近一个，不逐轮补投历史任务。
+  assert.equal(codexDeliverySlot(task,
+    new Date(2026, 8, 20, 16, 4, 20), previous)?.getTime(),
+  new Date(2026, 8, 20, 16, 0).getTime());
+});
+
+test('Codex recurring first patrol does not replay an older slot', () => {
+  const task = { cron: '*/5 * * * *', recurring: true };
+  assert.equal(codexDeliverySlot(task,
+    new Date(2026, 8, 20, 15, 45, 30))?.getTime(),
+  new Date(2026, 8, 20, 15, 45).getTime());
+  assert.equal(codexDeliverySlot(task,
+    new Date(2026, 8, 20, 15, 47, 30)), null);
+});
+
+test('Codex one-shot delivery retains its created-time catch-up semantics', () => {
+  const task = {
+    cron: '30 15 20 9 *', recurring: false,
+    createdAt: new Date(2026, 8, 20, 14, 0).getTime(),
+  };
+  assert.equal(codexDeliverySlot(task,
+    new Date(2026, 8, 20, 15, 29)), null);
+  assert.equal(codexDeliverySlot(task,
+    new Date(2026, 8, 20, 16, 0))?.getTime(),
+  new Date(2026, 8, 20, 15, 30).getTime());
+  assert.equal(codexDeliverySlot({ ...task, createdAt: undefined },
+    new Date(2026, 8, 20, 16, 0)), null);
 });

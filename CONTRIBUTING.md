@@ -28,9 +28,9 @@ node --test
 | `src/internals.mjs` | 可替换的 `deps` 容器、系统级默认实现与共享数据守卫 |
 | `src/constants.mjs`、`src/paths.mjs` | 行为常量、扫描排除项与自产物路径 |
 | `src/patrol.mjs` | 巡检主状态机 |
-| `src/tasks.mjs` | 工作区发现、任务读取、工作区模型配置、续期与归属写入 |
-| `src/cron.mjs` | cron 解析、预热窗口与上游投递边界 |
-| `src/sessions.mjs`、`src/registry.mjs` | Herdr 会话生命周期与 Claude Code 会话登记识别 |
+| `src/tasks.mjs` | 工作区发现、任务读取、工作区执行器与模型配置、续期与归属写入 |
+| `src/cron.mjs` | cron 解析、Claude 预热窗口与上游投递边界、Codex 到点投递落点 |
+| `src/sessions.mjs`、`src/registry.mjs` | Herdr 会话生命周期、Codex 终端投递与 Claude Code 会话登记识别 |
 | `src/config.mjs` | 配置、状态与心跳的读写和校验 |
 | `src/service.mjs` | install、uninstall、launchd 与启动链健康检查 |
 | `src/overview.mjs`、`src/list.mjs`、`src/logs.mjs`、`src/display.mjs` | 总览、任务列表、日志命令与终端展示 |
@@ -42,8 +42,9 @@ node --test
 
 - 对具有有效 ID 的显式周期任务，自动续期与周期任务 ID 改小是每轮无条件执行的最强约束，不是可选功能。历史上的 `autoRenew`／`autoMinId` 只删除了配置开关，语义是取消开关并始终自动执行；后续维护不得再把「删除配置」扩大成「删除功能本体」。`test/tasks.test.mjs` 与 `test/patrol.test.mjs` 中的无条件执行、幂等和身份迁移用例是回归约束
 - 一任务一个 Claude 会话是核心模型，不为减少进程数合并会话。当前会话长期保留到下一代预热启动前，不能擅自改成界面静默后提前回收；idle 一小时等短期策略只是未来探索方向，实施时必须单独明确触发证据、资源语义和回归测试
+- Codex 是工作区级 `executor: "codex"` 的纯终端投递链：不做任务级覆盖，不迁移或暂停 Claude 原生任务，不引入 `codex exec`、执行结果跟踪或成功重跑；`deliveredSlot` 只用于防止同落点重复 send
 - Herdr 命名锚点只是 hc 尚不能直接创建、命名 space 并设置所需目录时的临时方案。不要围绕它继续增加空间管理抽象；hc 原生能力满足后删除锚点及其专用状态，保留真实任务终端的固定归组
-- 只调度具有有效 ID 的任务，不恢复匿名内容身份；工作区模型配置只有顶层 `model`，不恢复逐任务覆盖及改号别名；`list` 与总览只展示 cron 设定落点，内部上游窗口算法不得重新包装成精确投递预测
+- 只调度具有有效 ID 的任务，不恢复匿名内容身份；工作区配置只有顶层 `model` 与 `executor`，不恢复逐任务覆盖及改号别名；`list` 与总览只展示 cron 设定落点，内部上游窗口算法不得重新包装成精确投递预测
 
 新增命令、配置、长期状态或预测性展示前，先写清谁会在什么真实场景使用，以及现有自动巡检和 `list`、`logs`、`run` 为什么不够；回答不出就不做。「以后可能有用」不是需求，展示数字也必须能支持具体判断或操作
 

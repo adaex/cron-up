@@ -134,16 +134,21 @@ export function readTasks(ws) {
   return doc === null ? null : doc.tasks.filter(isPlainObject);
 }
 
-// 工作区配置只保留统一的默认模型。旧 tasks 覆盖不能静默忽略，否则升级后
-// 可能用错模型；明确报错并暂停新启动，删除该字段后恢复。
+// 工作区配置只保留统一的默认模型与执行器。旧 tasks 覆盖不能静默忽略，否则
+// 升级后可能用错模型；明确报错并暂停新启动，删除该字段后恢复。
 function workspaceConfigError(config) {
   if (!isPlainObject(config)) return '顶层应是 JSON 对象';
   if (config.model !== undefined
       && (typeof config.model !== 'string' || !config.model.trim())) {
     return '的 model 应是非空字符串';
   }
+  if (config.executor !== undefined
+      && (typeof config.executor !== 'string'
+        || !['claude', 'codex'].includes(config.executor.trim()))) {
+    return '的 executor 只支持 claude 或 codex';
+  }
   if (Object.hasOwn(config, 'tasks')) {
-    return '不再支持 tasks.<任务id>.model，请删除 tasks，只保留顶层 model';
+    return '不再支持 tasks.<任务id>.model，请删除 tasks，只保留顶层配置';
   }
   return null;
 }
@@ -167,6 +172,7 @@ export function readWorkspaceConfig(ws) {
   const shapeError = workspaceConfigError(config);
   if (shapeError) return invalid(shapeError);
   if (config.model !== undefined) config.model = config.model.trim();
+  if (config.executor !== undefined) config.executor = config.executor.trim();
   return { config, error: null };
 }
 
@@ -174,6 +180,12 @@ export function readWorkspaceConfig(ws) {
 // 配置无效时同样没有可用模型，但巡检会在到达启动前停下。
 export function configuredModel(workspaceConfig) {
   return workspaceConfig.config?.model;
+}
+
+// 执行器是整个工作区的唯一选择，缺省保持 Claude Code；配置无效时同样退回
+// claude，由原有错误分支冻结新启动，绝不把坏配置误读成 Codex。
+export function configuredExecutor(workspaceConfig) {
+  return workspaceConfig.config?.executor ?? 'claude';
 }
 
 // 只支持具有非空字符串 id 的任务。缺少有效 id 的条目由调用方展示并跳过，

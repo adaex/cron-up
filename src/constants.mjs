@@ -9,7 +9,7 @@ export const DEFAULT_CONFIG = {
   roots: ['~/space', '~/workspace', '~/tasks'],
 };
 
-// 所有预热会话共用固定 space ID。cron-up 只通过 hc 操作 Core，不调用 App
+// 所有后台任务会话共用固定 space ID。cron-up 只通过 hc 操作 Core，不调用 App
 // 能力。普通 zsh 锚点是 hc 不能直接创建、命名 space 并设置目录时的临时方案，
 // 用于尽力获得 cron-tasks 默认显示名；hc 原生支持后删除。锚点只在确实要新建
 // Claude Code 会话前按需准备，不在平静巡检中补建；不保证 tab 顺序，手动移位

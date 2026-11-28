@@ -1,6 +1,6 @@
-// 预热会话由 Herdr 托管：zsh → claude，终端地址用于展示、认领、停止与
-// 历史读取。state 保存根 pid 和启动指纹，供 Claude 登记认亲、低开销存活
-// 检查及停止前身份核验使用。
+// 后台会话由 Herdr 托管：两种执行器都先启动无参数 zsh，再通过 hc send 写入
+// 启动命令，Codex 随后接收 prompt。终端地址用于展示、认领、停止与历史读取；
+// state 保存根 pid 和启动指纹，供存活检查及停止前身份核验使用。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -74,20 +74,26 @@ export function requireHerdr() {
   return hc;
 }
 
-export function herdrSessionArgv(hc, ws, taskId, model, name) {
-  // Herdr 使用 core 的登录会话环境，不继承巡检调用方。-lic 按 zsh 自己的
-  // 规则加载完整配置，让 claude 函数与路由生效，无需手工 source 或清理环境。
-  // Claude 原生 --name 同时命名会话与终端标题；只透传显式配置的模型，
-  // 权限模式及其余行为服从 Claude Code 自身配置。
-  const namePart = name ? ` --name ${shellQuote(name)}` : '';
-  const modelPart = model ? ` --model ${shellQuote(model)}` : '';
+export function herdrSessionArgv(hc, ws, taskId) {
+  // 两种执行器都只启动无参数 zsh，再由 hc send 写入各自启动命令。Herdr 使用
+  // Core 的登录会话环境，不额外叠加 shell 启动参数或构造调用方环境。
   return [
     hc, 'run', '--json', '--bg', '--no-parent',
     '--cwd', ws,
     '--label', `cron-up=${taskId}`,
     '--label', `herdr.space=${HERDR_SPACE_ID}`,
-    '/bin/zsh', '-lic', `claude${namePart}${modelPart}`,
+    '/bin/zsh',
   ];
+}
+
+export function agentLaunchCommand(executor, model, name) {
+  if (!['claude', 'codex'].includes(executor)) {
+    throw new Error(`不支持的执行器：${executor}`);
+  }
+  // --name 只用于 Claude 的原生会话与终端命名；--model 对两种执行器一致透传。
+  const namePart = executor === 'claude' && name ? ` --name ${shellQuote(name)}` : '';
+  const modelPart = model ? ` --model ${shellQuote(model)}` : '';
+  return `${executor}${namePart}${modelPart}`;
 }
 
 export function herdrAnchorArgv(hc, cwd = HERDR_ANCHOR_CWD) {
@@ -97,7 +103,7 @@ export function herdrAnchorArgv(hc, cwd = HERDR_ANCHOR_CWD) {
     '--label', `${HERDR_ANCHOR_KEY}=1`,
     '--label', `herdr.space=${HERDR_SPACE_ID}`,
     '--label', `herdr.tab=${HERDR_ANCHOR_TAB_ID}`,
-    '/bin/zsh', '-il',
+    '/bin/zsh',
   ];
 }
 
@@ -178,9 +184,9 @@ function herdrTerminal(hc, command, address, timeout = 5000) {
   }
 }
 
-// 启动一个 Herdr 终端。成功返回扁平身份；失败抛错。已经拿到地址后的任何
-// 失败都先尝试清理刚创建的终端，调用方不直拉第二个，避免启动结果不明时双开。
-function launchHerdrTerminal(argv) {
+// 启动一个 Herdr 终端，并在身份核验后依次发送 inputs。成功返回扁平身份；
+// 拿到地址后的任何失败都走同一条清理路径，避免启动结果不明时双开。
+function launchHerdrTerminal(argv, inputs = []) {
   const run = deps.execFile(argv[0], argv.slice(1), { timeout: 15000 });
   if (run.status !== 0) throw new Error(herdrResultDetail(run));
 
@@ -223,21 +229,47 @@ function launchHerdrTerminal(argv) {
       ? `读取进程身份指纹失败：${fingerprintError?.message ?? fingerprintError}`
       : '未读到进程身份指纹');
   }
+  for (const text of inputs) {
+    let sent;
+    try {
+      sent = deps.execFile(hc, ['send', address, text], { timeout: 15000 });
+    } catch (e) {
+      return fail(e?.message ?? e);
+    }
+    if (sent.status !== 0) return fail(herdrResultDetail(sent));
+  }
   return { pid, procStart, herdr: address };
 }
 
-export function spawnSession(ws, taskId, model, name) {
-  const hc = deps.findHerdr();
-  if (!hc) {
-    deps.log(`Herdr 会话启动失败 ${ws} 任务 ${taskId}：未找到 hc 命令`);
-    return null;
-  }
+// 两种执行器共用同一条启动链：hc run 无参数 zsh → 核验终端身份 → hc send
+// 启动命令；Codex 仅在 inputs 中多一个 prompt。action 只用于失败日志。
+function spawnAgentSession(ws, taskId, inputs, action) {
   try {
-    return launchHerdrTerminal(herdrSessionArgv(hc, ws, taskId, model, name));
+    const hc = deps.findHerdr();
+    if (!hc) throw new Error('未找到 hc 命令');
+    return launchHerdrTerminal(herdrSessionArgv(hc, ws, taskId), inputs);
   } catch (e) {
-    deps.log(`Herdr 会话启动失败 ${ws} 任务 ${taskId}：${e?.message ?? e}`);
+    deps.log(`Herdr ${action}失败 ${ws} 任务 ${taskId}：${e?.message ?? e}`);
     return null;
   }
+}
+
+export function spawnSession(ws, taskId, model, name) {
+  return spawnAgentSession(ws, taskId, [
+    agentLaunchCommand('claude', model, name),
+  ], '会话启动');
+}
+
+// 到点启动 Codex 并依次写入启动命令和完整 prompt。hc send 成功只证明文本已
+// 交给终端，不推断 Codex 是否执行成功；prompt 是独立参数，不拼进 shell 命令。
+export function spawnCodexSession(ws, taskId, model, prompt) {
+  if (typeof prompt !== 'string' || !prompt.trim()) {
+    deps.log(`Herdr Codex 投递失败 ${ws} 任务 ${taskId}：prompt 不是非空字符串`);
+    return null;
+  }
+  return spawnAgentSession(ws, taskId, [
+    agentLaunchCommand('codex', model), prompt,
+  ], 'Codex 投递');
 }
 
 // 核对当前进程指纹与 Herdr 元数据后用 hc kill。pid 必须大于 1，避免
@@ -399,6 +431,7 @@ Object.assign(deps, {
   ensureHerdrAnchor,
   syncHerdrTaskId,
   spawnSession,
+  spawnCodexSession,
   stopSession,
   sessionIdleSeconds,
   getHerdrTerminal,

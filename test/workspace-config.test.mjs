@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import {
-  readWorkspaceConfig, configuredModel, maintainWorkspace,
+  readWorkspaceConfig, configuredModel, configuredExecutor, maintainWorkspace,
 } from '../src/tasks.mjs';
 import { WORKSPACE_CONFIG_REL } from '../src/paths.mjs';
 import {
@@ -23,6 +23,27 @@ test('missing workspace config preserves the Claude Code default', (t) => {
   const cfg = readWorkspaceConfig(s.ws);
   assert.equal(cfg.error, null);
   assert.equal(configuredModel(cfg), undefined);
+  assert.equal(configuredExecutor(cfg), 'claude');
+});
+
+test('workspace executor selects Codex for the whole workspace', (t) => {
+  const s = setup(t);
+  writeJson(s.file, { executor: ' codex ', model: 'claude-opus-5-5' });
+  const cfg = readWorkspaceConfig(s.ws);
+  assert.equal(cfg.error, null);
+  assert.equal(configuredExecutor(cfg), 'codex');
+  assert.equal(configuredModel(cfg), 'claude-opus-5-5');
+});
+
+test('invalid executor rejects the workspace instead of silently selecting a tool', (t) => {
+  const s = setup(t);
+  for (const executor of ['', 'auto', 'codex-exec', 42, true]) {
+    writeJson(s.file, { executor });
+    const cfg = readWorkspaceConfig(s.ws);
+    assert.equal(cfg.config, null, JSON.stringify(executor));
+    assert.ok(cfg.error.includes('executor 只支持 claude 或 codex'));
+    assert.equal(configuredExecutor(cfg), 'claude');
+  }
 });
 
 test('workspace default model is trimmed and unknown future fields are ignored', (t) => {
@@ -42,7 +63,7 @@ test('legacy per-task model overrides are an explicit config error', (t) => {
   const cfg = readWorkspaceConfig(s.ws);
   assert.equal(cfg.config, null);
   assert.ok(cfg.error.includes('不再支持 tasks'));
-  assert.ok(cfg.error.includes('只保留顶层 model'));
+  assert.ok(cfg.error.includes('只保留顶层配置'));
   assert.equal(configuredModel(cfg), undefined);
 });
 

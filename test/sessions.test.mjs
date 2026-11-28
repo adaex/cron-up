@@ -5,10 +5,12 @@ import path from 'node:path';
 
 import {
   spawnSession,
+  spawnCodexSession,
   stopSession,
   findHerdr,
   ensureHerdrAnchor,
   herdrSessionArgv,
+  agentLaunchCommand,
   herdrAnchorArgv,
   syncHerdrTaskId,
   sessionIdleSeconds,
@@ -89,23 +91,68 @@ test('syncHerdrTaskId refuses to relabel a terminal owned by another task', (t) 
   assert.equal(ent.herdrTaskId, '554e2879');
 });
 
-test('Herdr argv passes the task summary to Claude without changing the native launch', () => {
+test('Herdr argv starts the same plain zsh for either executor', () => {
   const ws = '/Users/aex/My Proj';
-  assert.deepEqual(herdrSessionArgv('/opt/herdr/hc', ws, '00000001', undefined, '每日 汇总'), [
+  assert.deepEqual(herdrSessionArgv('/opt/herdr/hc', ws, '00000001'), [
     '/opt/herdr/hc', 'run', '--json', '--bg', '--no-parent',
     '--cwd', ws,
     '--label', 'cron-up=00000001',
     '--label', 'herdr.space=cron-tasks',
-    '/bin/zsh', '-lic', "claude --name '每日 汇总'",
+    '/bin/zsh',
   ]);
-  assert.equal(
-    herdrSessionArgv('/opt/herdr/hc', ws, '00000001', "model; printf 'bad'", '每日 汇总').at(-1),
-    `claude --name '每日 汇总' --model 'model; printf '"'"'bad'"'"''`,
-  );
-  assert.equal(
-    herdrSessionArgv('/opt/herdr/hc', ws, '00000001', undefined, "task; printf 'bad'").at(-1),
-    `claude --name 'task; printf '"'"'bad'"'"''`,
-  );
+});
+
+test('agent launch commands pass model consistently and name only to Claude', () => {
+  assert.equal(agentLaunchCommand('claude', undefined, '每日 汇总'),
+    "claude --name '每日 汇总'");
+  assert.equal(agentLaunchCommand('claude', "model; printf 'bad'", '每日 汇总'),
+    `claude --name '每日 汇总' --model 'model; printf '"'"'bad'"'"''`);
+  assert.equal(agentLaunchCommand('codex', "model; printf 'bad'", 'ignored'),
+    `codex --model 'model; printf '"'"'bad'"'"''`);
+  assert.equal(agentLaunchCommand('codex'), 'codex');
+  assert.throws(() => agentLaunchCommand('other'), /不支持的执行器/);
+});
+
+test('Codex spawn sends codex and the raw prompt in order', (t) => {
+  const deps = mockDeps(t);
+  deps.procStartedAt = () => 'start';
+  const calls = [];
+  deps.execFile = (file, args) => {
+    calls.push(args);
+    if (args[0] === 'run') return { status: 0, stdout: '{"address":"t7"}' };
+    if (args[0] === 'get') {
+      return { status: 0, stdout: '{"pid":4242}', stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const prompt = 'kaboo 上报，结果通过木偶发到群里; $(printf not-shell)';
+  assert.deepEqual(spawnCodexSession('/ws', '00000001', 'gpt-test', prompt), {
+    pid: 4242, procStart: 'start', herdr: 't7',
+  });
+  assert.deepEqual(calls.map((args) => args[0]), ['run', 'get', 'send', 'send']);
+  assert.deepEqual(calls[2], ['send', 't7', 'codex --model gpt-test']);
+  assert.deepEqual(calls[3], ['send', 't7', prompt]);
+});
+
+test('Codex prompt send failure cleans the new terminal and returns null', (t) => {
+  const deps = mockDeps(t);
+  deps.procStartedAt = () => 'start';
+  const calls = [];
+  deps.execFile = (file, args) => {
+    calls.push(args);
+    if (args[0] === 'run') return { status: 0, stdout: '{"address":"t7"}' };
+    if (args[0] === 'get') return { status: 0, stdout: '{"pid":4242}' };
+    if (args[0] === 'kill') return { status: 0, stdout: '{"state":"finished"}' };
+    if (args[2] === 'codex') return { status: 0, stdout: '', stderr: '' };
+    return { status: 1, stdout: '', stderr: 'send failed' };
+  };
+  const logged = [];
+  deps.log = (msg) => logged.push(msg);
+  assert.equal(spawnCodexSession('/ws', '00000001', undefined, '每日汇总'), null);
+  assert.deepEqual(calls.map((args) => args[0]),
+    ['run', 'get', 'send', 'send', 'kill']);
+  assert.ok(logged[0].includes('send failed'));
+  assert.ok(logged[0].includes('已清理刚创建的 Herdr 终端'));
 });
 
 test('Herdr anchor argv keeps a plain zsh at the fixed naming directory', () => {
@@ -115,7 +162,7 @@ test('Herdr anchor argv keeps a plain zsh at the fixed naming directory', () => 
     '--label', 'cron-up-anchor=1',
     '--label', 'herdr.space=cron-tasks',
     '--label', 'herdr.tab=cron-tasks-anchor',
-    '/bin/zsh', '-il',
+    '/bin/zsh',
   ]);
 });
 
@@ -208,14 +255,18 @@ test('spawn returns one flat Herdr session identity without a caller env or log'
     if (args[0] === 'run') {
       return { status: 0, stdout: '{"address":"t7"}', stderr: '' };
     }
-    assert.deepEqual(args, ['get', '--json', 't7']);
-    return { status: 0, stdout: '{"pid":4242}', stderr: '' };
+    if (args[0] === 'get') {
+      assert.deepEqual(args, ['get', '--json', 't7']);
+      return { status: 0, stdout: '{"pid":4242}', stderr: '' };
+    }
+    return { status: 0, stdout: '', stderr: '' };
   };
   assert.deepEqual(spawnSession('/ws', '00000001', undefined, '每日 汇总'), {
     pid: 4242, procStart: 'start', herdr: 't7',
   });
-  assert.equal(calls.length, 2);
-  assert.equal(calls[0].args.at(-1), "claude --name '每日 汇总'");
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].args.at(-1), '/bin/zsh');
+  assert.deepEqual(calls[2].args, ['send', 't7', "claude --name '每日 汇总'"]);
   assert.equal('env' in calls[0].opts, false, 'Herdr 使用 core 环境，不构造调用方 env');
 });
 

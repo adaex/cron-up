@@ -1,7 +1,7 @@
 {
   "name": "cron-up",
   "version": "26.11.44",
-  "description": "为 Claude Code 定时任务在触发前按需预热交互会话",
+  "description": "为 Claude Code 定时任务预热，或按工作区交给 Codex 到点投递",
   "type": "module",
   "bin": {
     "cron-up": "bin/cron-up.mjs"
@@ -26,6 +26,7 @@
   "keywords": [
     "cron",
     "claude-code",
+    "codex",
     "launchd",
     "scheduler",
     "session",

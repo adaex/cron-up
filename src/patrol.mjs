@@ -1,9 +1,6 @@
-// 一轮巡检：发现工作区 → 自动维护任务文件（续期/周期任务 id 改小/盖印）→
-// 保证每个「创建者会话已死且处于预热窗口」的任务都有一个只属于它的健康会话。
-// 这是 launchd 的入口（每 N 秒被拉起一次，跑完即退）。本轮新拉起的会话
-// 在所有工作区决策完后轮内等待登记（至多 WARMUP_WAIT_MS），认亲同一轮
-// 补盖归属印；等不到的留给跨轮宽限，绝不当轮判死。状态机还覆盖：卡死
-// 退休、失败冷却、下一代预热前换代、resume 接管脱离、孤儿认领与任务消失回收。
+// 一轮巡检：发现工作区 → 自动维护任务文件 → 按工作区执行器处理。Claude 沿用
+// 预热、登记认亲、归属盖印与代次管理；Codex 在 cron 落点后启动 Herdr 终端并
+// 发送 prompt，只保存待投与已投落点，不跟踪执行结果。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,15 +46,22 @@ import {
   taskSig,
   readWorkspaceConfig,
   configuredModel,
+  configuredExecutor,
 } from './tasks.mjs';
-import { taskWanted, nextWarmupAfterMs } from './cron.mjs';
+import {
+  taskWanted,
+  taskIsOneshot,
+  nextWarmupAfterMs,
+  codexDeliverySlot,
+} from './cron.mjs';
 import { sessionDebugCommand, requireHerdr } from './sessions.mjs';
 import { TASK_REL } from './paths.mjs';
-import { elapsedZh, pad2, taskSummary } from './display.mjs';
+import { elapsedZh, pad2, taskSummary, fmtMDHM } from './display.mjs';
 
 // 事件类型 → 轮末汇总里的中文标签。平静轮也会打出「本轮无动作」。
 const EVENT_LABELS = [
   ['spawn', '启动'],
+  ['deliver', 'Codex 投递'],
   ['recycle', '回收'],
   ['exit', '会话退出'],
   ['stuck', '卡死退休'],
@@ -291,6 +295,11 @@ function noteReowned(ws, result, stats) {
 function enterCooldown(ent, ws, key, fails, cur, stats) {
   ent.cooldownUntil = cur + COOLDOWN_SECONDS;
   bump(stats, 'cool');
+  if (ent.executor === 'codex') {
+    deps.log(`冷却 ${ws} 任务 ${key}：Codex 投递连续失败 ${fails} 次，`
+      + `暂停重试 ${COOLDOWN_SECONDS / 60} 分钟`);
+    return;
+  }
   deps.log(`冷却 ${ws} 任务 ${key}：仍有任务需要会话，但预热连续失败 `
     + `${fails} 次，暂停重试 ${COOLDOWN_SECONDS / 60} 分钟`);
 }
@@ -308,11 +317,116 @@ function moveTaskEntry(bucket, from, to) {
   return moved;
 }
 
+// Codex 只做到点投递：启动与发送失败留下 pendingSlot 供下轮重试；send 成功
+// 记 deliveredSlot，之后不等待回答、不判断执行结果。新落点替换旧终端，状态仍
+// 沿用现有任务 ID 迁移与任务删除回收。
+function patrolCodexTask({
+  ws, key, t, sig, ent, now, previousNow, cur, bucket, stats, note, stopEntry, model,
+}) {
+  // 一次性任务只有一个落点；已投后不必每轮重新解析并搜索它。
+  if (ent?.executor === 'codex' && Number.isSafeInteger(ent.deliveredSlot)
+      && taskIsOneshot(t)) return;
+  const due = codexDeliverySlot(t, now, previousNow);
+  let slotMs = due?.getTime() ?? null;
+  if (ent?.executor === 'codex' && Number.isSafeInteger(ent.pendingSlot)
+      && (slotMs === null || ent.pendingSlot > slotMs)) {
+    slotMs = ent.pendingSlot;
+  }
+  if (slotMs === null) return;
+  if (ent?.executor === 'codex' && (ent.deliveredSlot ?? -Infinity) >= slotMs) return;
+  if (ent?.executor === 'codex' && isCooling(ent, cur)) {
+    // 冷却期间也可能跨过一个新落点。先保留最新落点，否则心跳前进后只会
+    // 重试旧 pendingSlot，违背周期任务只补最近落点的口径。
+    ent.pendingSlot = slotMs;
+    return;
+  }
+
+  if (ent && deps.trackedAlive(ent)) {
+    // 停止失败时也要把新落点留在状态里；否则心跳前进后，下一轮就再也看
+    // 不到这次落点。保留旧 pid 与终端身份，下轮先继续安全停止，不直接双开。
+    ent.executor = 'codex';
+    ent.pendingSlot = slotMs;
+    const stopped = stopEntry(ent, key, 'recycle',
+      `回收 ${ws} 任务 ${key} pid=${ent.pid}：已到新的 Codex 投递落点，`
+      + '结束上一代终端');
+    if (!stopped) return;
+  }
+
+  const fails = ent?.executor === 'codex'
+    ? (ent.cooldownUntil ? 0 : (ent.fails ?? 0)) : 0;
+  const attempt = setOwn(bucket, key, {
+    ws,
+    taskId: key,
+    sig,
+    executor: 'codex',
+    pid: null,
+    startedAt: cur,
+    pendingSlot: slotMs,
+    fails,
+  });
+
+  if (fails >= FAIL_LIMIT) {
+    enterCooldown(attempt, ws, key, fails, cur, stats);
+    return;
+  }
+
+  // state 可能在启动失败且清理失败后丢失终端身份。Codex 不认领旧终端继续
+  // 执行，但也不能直接双开；启动前按机器标签找到它时，先核验并安全停止。
+  let orphan = null;
+  let orphanQueryFailed = false;
+  try {
+    orphan = deps.findHerdrOrphan(ws, key);
+  } catch (e) {
+    // 查询结果不明时不能启动新终端，但也不能中断同工作区的后续任务。
+    orphanQueryFailed = true;
+    deps.log(`Codex 投递前检查旧终端失败 ${ws} 任务 ${key}：${e?.message ?? e}；`
+      + '本轮不启动新终端，保留待投状态');
+  }
+  if (orphan) {
+    Object.assign(attempt, orphan);
+    const stopped = stopEntry(attempt, key, 'recycle',
+      `回收 ${ws} 任务 ${key} pid=${orphan.pid}：Codex 投递前发现未跟踪的`
+      + '同任务终端，先结束它再启动本代');
+    if (!stopped) return;
+    attempt.pid = null;
+    delete attempt.procStart;
+    delete attempt.herdr;
+  }
+
+  const spawned = orphanQueryFailed
+    ? null : deps.spawnCodexSession(ws, key, model, t.prompt);
+  if (spawned?.pid == null) {
+    attempt.fails = fails + 1;
+    if (attempt.fails >= FAIL_LIMIT) {
+      enterCooldown(attempt, ws, key, attempt.fails, cur, stats);
+    } else {
+      note('fail', `Codex 投递失败 ${ws} 任务 ${key}：落点 `
+        + `${fmtMDHM(new Date(slotMs))} 尚未完成终端投递`
+        + `（连续失败计数 ${attempt.fails}），下轮巡检继续重试`);
+    }
+    return;
+  }
+
+  Object.assign(attempt, {
+    pid: spawned.pid,
+    procStart: spawned.procStart,
+    herdr: spawned.herdr,
+    deliveredSlot: slotMs,
+    fails: 0,
+  });
+  delete attempt.pendingSlot;
+  note('deliver', `已投递 Codex ${ws} 任务 ${key}：落点 `
+    + `${fmtMDHM(new Date(slotMs))}，pid=${spawned.pid}`
+    + `${model ? `，模型 ${model}` : ''}，Herdr ${spawned.herdr}；`
+    + 'prompt 已写入终端，不跟踪后续执行结果');
+}
+
 // 保证一个工作区里每个死主窗口任务都有专属预热，并完成本文件的续期/盖印
 // 维护。bucket 是 state[ws]（原地修改）。返回 pending：本轮新启动或认领、
 // 尚未认亲的 {ws,key,pid} 列表，cmdRun 据此轮内等待登记并补盖印。
-// previousNow 是上一轮成功巡检时刻，只用于在进入窗口的首轮记录跳过原因，
-// 避免高频任务每轮重复刷诊断日志；没有历史时刻时把当前窗口当作首次进入。
+// previousNow 是上一轮成功巡检时刻：Claude 用它只在进入窗口的首轮记录跳过
+// 原因，Codex 用它限定本轮新到的周期落点；没有历史时刻时分别按首次进入和
+// 当前分钟处理。
 export function patrolWorkspace(
   ws, bucket, taskfile, now, leadMs, cur, details, stats,
   previousNow = null,
@@ -366,7 +480,8 @@ export function patrolWorkspace(
     for (const [key, ent] of Object.entries(bucket)) {
       if (deps.trackedAlive(ent)) {
         const stopped = stopEntry(ent, key, 'recycle',
-          `回收 ${ws} 任务 ${key} pid=${ent.pid}：任务已全部清空，结束预热会话`);
+          `回收 ${ws} 任务 ${key} pid=${ent.pid}：任务已全部清空，结束`
+          + `${ent.executor === 'codex' ? 'Codex 会话' : '预热会话'}`);
         if (!stopped) continue;
       }
       delete bucket[key];
@@ -375,9 +490,10 @@ export function patrolWorkspace(
   }
 
   const workspaceConfig = readWorkspaceConfig(ws);
+  const executor = configuredExecutor(workspaceConfig);
   if (workspaceConfig.error) {
-    note('warn', `工作区模型配置无效：${workspaceConfig.error}；`
-      + '修复前不会启动新的预热会话，已有会话仍照常管理');
+    note('warn', `工作区配置无效：${workspaceConfig.error}；`
+      + '修复前不会启动新的会话，已有会话仍照常管理');
   }
 
   // 与任务文件层共用一份按键分组视图。重复键对应多条任务时，state 与
@@ -417,7 +533,7 @@ export function patrolWorkspace(
   // 轮新 spawn 的不在快照里，认亲由 cmdRun 的轮内等待补做；其余条目认
   // 不到下轮再认，不阻断任何决策。
   for (const ent of Object.values(bucket)) {
-    if (deps.trackedAlive(ent)) {
+    if (executor !== 'codex' && deps.trackedAlive(ent)) {
       claimEntry(ent, details, ws);
       syncTaskLabel(ent);
     }
@@ -431,13 +547,44 @@ export function patrolWorkspace(
     if (group.length !== 1) continue;
     const t = group[0];
     const sig = taskSig(t);
+    let ent = getOwn(bucket, key) ?? null;
+    // 同一个 ID 被改成新任务时，旧投递标记不能阻止新 prompt；旧终端仍留到
+    // 下一个投递落点再按代次回收。即使当前临时切到 Claude，也要作废旧
+    // Codex 标记，否则这里更新 sig 后，切回 Codex 就认不出任务已经改过。
+    if (ent?.executor === 'codex' && ent.sig && ent.sig !== sig) {
+      delete ent.pendingSlot;
+      delete ent.deliveredSlot;
+    }
+    if (ent) ent.sig = sig;
+
+    if (executor === 'codex') {
+      patrolCodexTask({
+        ws, key, t, sig, ent, now, previousNow, cur, bucket, stats, note, stopEntry,
+        model: configuredModel(workspaceConfig),
+      });
+      continue;
+    }
+
+    // Codex 已在上面分支返回，只有 Claude 才计算预热窗口和进入窗口日志条件。
     const wanted = taskWanted(t, now, leadMs);
     // 只在进入窗口的那一轮解释无需新启动的原因；持续处于窗口的高频任务
     // 不能每 5 分钟重复刷同一条跳过日志。
     const enteredWindow = wanted && (previousNow === null
       || !taskWanted(t, previousNow, leadMs));
-    let ent = getOwn(bucket, key) ?? null;
-    if (ent) ent.sig = sig;
+    // 从 Codex 改回默认执行器时，只回收 cron-up 自己跟踪的旧终端并恢复原有
+    // 预热分支；不迁移、停用或重建任何 Claude 任务。
+    if (ent?.executor === 'codex') {
+      if (!wanted) continue;
+      if (deps.trackedAlive(ent)) {
+        const stopped = stopEntry(ent, key, 'recycle',
+          `回收 ${ws} 任务 ${key} pid=${ent.pid}：工作区已改回 Claude，`
+          + '结束 Codex 终端并恢复原有预热');
+        if (!stopped) continue;
+      }
+      delete bucket[key];
+      ent = null;
+    }
+
     const ownerIsOurs = entryClaimed(ent)
       && typeof t.createdBySessionId === 'string'
       && t.createdBySessionId === ent.sessionId;
@@ -565,7 +712,7 @@ export function patrolWorkspace(
     // 管理；这里只冻结新启动，且不把这种人为配置问题计入启动失败/冷却。
     if (workspaceConfig.error) {
       if (enteredWindow) {
-        deps.log(`不预热 ${ws} 任务 ${key}：工作区模型配置无效，`
+        deps.log(`不预热 ${ws} 任务 ${key}：工作区配置无效，`
           + '修复前暂停新启动');
       }
       continue;
@@ -699,7 +846,8 @@ export function patrolWorkspace(
     if (currentKeys.has(key)) continue;
     if (deps.trackedAlive(ent)) {
       const stopped = stopEntry(ent, key, 'recycle',
-        `回收 ${ws} 任务 ${key} pid=${ent.pid}：对应任务已删除，结束预热会话`);
+        `回收 ${ws} 任务 ${key} pid=${ent.pid}：对应任务已删除，结束`
+        + `${ent.executor === 'codex' ? 'Codex 会话' : '预热会话'}`);
       if (!stopped) continue;
     }
     delete bucket[key];
@@ -910,6 +1058,14 @@ export async function cmdRun(args) {
     const exitLine = (ws, taskId, old) => {
       const base = `会话退出 ${ws} 任务 ${taskId} pid=${old.pid}：`
         + `非巡检主动结束（已存活 ${elapsedZh(cur - (old.startedAt ?? cur))}）`;
+      if (old.executor === 'codex') {
+        const deliveryState = Number.isSafeInteger(old.pendingSlot)
+          ? '仍有落点尚未完成终端投递，后续巡检按待投状态处理'
+          : Number.isSafeInteger(old.deliveredSlot)
+            ? '该落点此前已完成终端投递，不会因此重复发送'
+            : '该落点尚未确认投递，后续巡检按待投状态处理';
+        return `${base}；${deliveryState}；历史可用 ${sessionDebugCommand(old)} 查看`;
+      }
       if (entryClaimed(old)) {
         return `${base}；该会话此前已完成登记，退出本身不代表任务成功或失败；`
           + '后续是否重新预热仍由任务窗口决定，历史可用 '
@@ -1000,6 +1156,14 @@ export async function cmdRun(args) {
           setOwn(out, taskId, ent);
           continue;
         }
+        // Codex 的投递标记必须在终端退出后继续保留，否则下一轮会把同一落点
+        // 当成新任务重复 send。任务仍在文件里时保留；删除任务走前面的回收。
+        if (ent.executor === 'codex'
+            && (Number.isSafeInteger(ent.pendingSlot)
+              || Number.isSafeInteger(ent.deliveredSlot))) {
+          setOwn(out, taskId, ent);
+          continue;
+        }
         if ((ent.fails ?? 0) > 0) {
           ent.deadSince ??= cur;
           if (cur - ent.deadSince < FAIL_TTL_SECONDS) {
@@ -1019,7 +1183,7 @@ export async function cmdRun(args) {
     const durationMs = Date.now() - startedAtMs;
     const durationZh = durationMs < 1000
       ? `${durationMs} 毫秒` : `${(durationMs / 1000).toFixed(1)} 秒`;
-    deps.log(`巡检结束：发现 ${found} 个工作区，活动交互会话 ${details.size} `
+    deps.log(`巡检结束：发现 ${found} 个工作区，活动 Claude 会话 ${details.size} `
       + `个；本轮${actions || '无动作'}，耗时 ${durationZh}`);
     saveHeartbeat({ ranAt: cur });
     return true;

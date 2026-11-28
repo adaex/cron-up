@@ -283,7 +283,7 @@ export function launcherHealth() {
   }
   if (!has('hc')) {
     return `启动脚本的 PATH 目录（${dirs.join('、')}）里找不到 hc，重跑 `
-      + 'cron-up install 重新解析；Herdr Core 是预热会话的必需依赖';
+      + 'cron-up install 重新解析；Herdr Core 是后台会话的必需依赖';
   }
   return null;
 }
@@ -411,7 +411,7 @@ export async function cmdUninstall(args) {
       const r = deps.launchctl('bootout', target);
       if (r.status !== 0) {
         deps.printErr(`从 launchd 卸载失败：\n${r.stderr.trim()}\n`
-          + '为避免留下无人回收的预热会话，本次不删除 LaunchAgent、配置或日志');
+          + '为避免留下无人回收的后台会话，本次不删除 LaunchAgent、配置或日志');
         throw new ExitError(1);
       }
       const after = deps.launchctlProbe();
@@ -427,9 +427,9 @@ export async function cmdUninstall(args) {
       deps.print('已从 launchd 卸载');
     }
 
-    // 服务没了就没有回收者：默认结束全部预热会话和命名锚点，不留无人回收
-    // 的孤儿。Herdr 清单是唯一终端来源；state 是否保留都不影响停止。已经
-    // 退出的终端无需打印停止进度，活终端仍由 stopSession 再核验一次身份。
+    // 服务没了就没有回收者：默认结束全部 Claude／Codex 后台会话和命名锚点，
+    // 不留无人回收的孤儿。Herdr 清单是唯一终端来源；state 是否保留都不影响
+    // 停止。已经退出的终端无需打印停止进度，活终端仍由 stopSession 再核验一次身份。
     const unsafe = [];
     for (const terminal of deps.listHerdrTerminals()) {
       const ent = {
@@ -443,7 +443,7 @@ export async function cmdUninstall(args) {
       if (!deps.trackedAlive(ent)) continue;
       const label = terminal.kind === 'anchor'
         ? `Herdr 命名锚点 ${terminal.address}（${terminal.cwd}）`
-        : `预热会话 ${terminal.cwd} 任务 ${terminal.taskId}（Herdr ${terminal.address}）`;
+        : `后台会话 ${terminal.cwd} 任务 ${terminal.taskId}（Herdr ${terminal.address}）`;
       deps.print(`正在结束${label}`);
       if (!deps.stopSession(ent)) unsafe.push(label);
     }

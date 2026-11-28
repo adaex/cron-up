@@ -204,19 +204,265 @@ async function setupMachine(t, { realDiscover = false } = {}) {
   } else {
     const bucket = {};
     m.bucket = bucket;
-    m.patrol = async (curSec = T0, taskOverride = null) => {
+    m.patrol = async (curSec = T0, taskOverride = null, previousNow = null) => {
       if (taskOverride !== null) writeTaskFile(WS, taskOverride);
       return patrolWorkspace(
         WS, bucket, taskfile, nowAt(curSec), LEAD_MS, curSec,
-        buildDetails(), null);
+        buildDetails(), null, previousNow);
     };
   }
+  return m;
+}
+
+async function setupCodexMachine(t, options = {}) {
+  const m = await setupMachine(t, options);
+  m.codexLog = [];
+  m.failCodex = false;
+  m.deps.spawnCodexSession = (ws, taskId, model, prompt) => {
+    m.codexLog.push({ ws, taskId, model, prompt });
+    if (m.failCodex) return null;
+    const rootPid = 9000 + m.spawns.length;
+    const rec = {
+      ws, taskId, prompt, rootPid, herdr: `codex-${rootPid}`,
+      claimed: false, sid: null, claudePid: null, executor: 'codex',
+    };
+    m.alive.add(rootPid);
+    m.spawns.push(rec);
+    return { pid: rootPid, procStart: `start-${rootPid}`, herdr: rec.herdr };
+  };
+  m.useCodex = () => writeJson(
+    path.join(m.WS, '.claude', 'cron-up.json'), { executor: 'codex' });
+  m.useCodex();
   return m;
 }
 
 const fileTasks = (m) => readJson(m.taskfile).tasks;
 const sidOf = (m, taskId) =>
   fileTasks(m).find((x) => x.id === taskId)?.createdBySessionId;
+
+// ---- 一任务一会话：核心场景 ----
+
+test('Codex workspace bypasses Claude ownership and delivers once at the cron slot', async (t) => {
+  const m = await setupCodexMachine(t);
+  const task = makeTask({
+    id: '00000001', cron: cronAt(0, nowAt(T0)), prompt: 'kaboo 上报，结果发群里',
+    createdBySessionId: 'owner-online',
+  });
+  m.addUser('owner-online');
+  writeTaskFile(m.WS, [task]);
+
+  await m.patrol();
+  assert.equal(m.spawnLog.length, 0, '即使 Claude 创建者在线也不启动预热');
+  assert.deepEqual(m.codexLog.map((x) => x.prompt), ['kaboo 上报，结果发群里']);
+  const ent = m.bucket['00000001'];
+  assert.equal(ent.executor, 'codex');
+  assert.equal(Number.isSafeInteger(ent.deliveredSlot), true);
+  assert.equal('pendingSlot' in ent, false);
+  assert.equal(fileTasks(m)[0].createdBySessionId, 'owner-online', '不改写 Claude 归属');
+
+  await m.patrol(T0, null, nowAt(T0));
+  assert.equal(m.codexLog.length, 1, '同一落点下一轮不重复 send');
+});
+
+test('Codex workspace forwards the same configured model as Claude', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeJson(path.join(m.WS, '.claude', 'cron-up.json'), {
+    executor: 'codex', model: 'gpt-test',
+  });
+  writeTaskFile(m.WS, [makeTask({ cron: cronAt(0, nowAt(T0)), prompt: '模型透传' })]);
+  await m.patrol();
+  assert.equal(m.codexLog.length, 1);
+  assert.equal(m.codexLog[0].model, 'gpt-test');
+  assert.ok(m.patrolLogs.some((line) => line.includes('模型 gpt-test')));
+});
+
+test('Codex waits for the slot rather than starting in the Claude warmup window', async (t) => {
+  const m = await setupCodexMachine(t);
+  const task = makeTask({ cron: cronAt(300, nowAt(T0)), prompt: '五分钟后执行' });
+  writeTaskFile(m.WS, [task]);
+
+  await m.patrol();
+  assert.equal(m.codexLog.length, 0, '预热窗口内不提前启动');
+  await m.patrol(T0 + 300, null, nowAt(T0));
+  assert.equal(m.codexLog.length, 1);
+  assert.equal(m.codexLog[0].prompt, '五分钟后执行');
+});
+
+test('Codex next slot recycles the previous terminal without monitoring execution', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '每分钟执行' })]);
+
+  await m.patrol();
+  const first = m.spawns[0];
+  await m.patrol(T0 + 60, null, nowAt(T0));
+  assert.equal(m.codexLog.length, 2);
+  assert.equal(m.alive.has(first.rootPid), false, '新落点回收上一代');
+  assert.equal(m.alive.has(m.spawns[1].rootPid), true);
+});
+
+test('Codex stop failure preserves the new pending slot without opening a second terminal', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '停止失败恢复' })]);
+  await m.patrol();
+  const originalStop = m.deps.stopSession;
+  m.deps.stopSession = () => false;
+  await m.patrol(T0 + 60, null, nowAt(T0));
+  const pending = m.bucket['00000001'];
+  assert.equal(Number.isSafeInteger(pending.pendingSlot), true);
+  assert.equal(m.codexLog.length, 1, '旧终端未停止时不另开');
+
+  m.deps.stopSession = originalStop;
+  await m.patrol(T0 + 61, null, nowAt(T0 + 60));
+  assert.equal(m.codexLog.length, 2);
+  assert.equal(m.bucket['00000001'].deliveredSlot, pending.pendingSlot);
+});
+
+test('Codex startup failure retains its pending slot for a later patrol', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ cron: cronAt(0, nowAt(T0)), prompt: '失败重试' })]);
+  m.failCodex = true;
+  await m.patrol();
+  const pending = m.bucket['00000001'];
+  assert.equal(Number.isSafeInteger(pending.pendingSlot), true);
+  assert.equal('deliveredSlot' in pending, false);
+
+  m.failCodex = false;
+  await m.patrol(T0 + 300, null, nowAt(T0));
+  assert.equal(m.codexLog.length, 2);
+  assert.equal(m.bucket['00000001'].deliveredSlot, pending.pendingSlot);
+  assert.equal('pendingSlot' in m.bucket['00000001'], false);
+});
+
+test('Codex cooldown retains a newer recurring slot instead of retrying the old one', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '冷却期间跨落点' })]);
+  m.failCodex = true;
+  for (let attempt = 0; attempt < FAIL_LIMIT; attempt += 1) {
+    await m.patrol(T0, null, attempt === 0 ? null : nowAt(T0));
+  }
+  const oldPending = m.bucket['00000001'].pendingSlot;
+  assert.equal(m.bucket['00000001'].fails, FAIL_LIMIT);
+  assert.ok(m.bucket['00000001'].cooldownUntil > T0 + 60);
+
+  await m.patrol(T0 + 60, null, nowAt(T0));
+  assert.ok(m.bucket['00000001'].pendingSlot > oldPending,
+    '冷却中也要把待投落点推进到最新周期');
+  assert.equal(m.codexLog.length, FAIL_LIMIT, '冷却本身不启动新终端');
+});
+
+test('Codex retry stops an untracked matching terminal before opening another', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ cron: cronAt(0, nowAt(T0)), prompt: '孤儿清理' })]);
+  const orphanPid = 4242;
+  m.alive.add(orphanPid);
+  m.deps.findHerdrOrphan = () => (m.alive.has(orphanPid) ? {
+    pid: orphanPid, procStart: `start-${orphanPid}`, herdr: 'codex-orphan',
+  } : null);
+  const originalStop = m.deps.stopSession;
+  m.deps.stopSession = () => false;
+
+  await m.patrol();
+  assert.equal(m.codexLog.length, 0, '未跟踪终端停不掉时不能直接双开');
+  assert.equal(m.bucket['00000001'].pid, orphanPid);
+  assert.equal(Number.isSafeInteger(m.bucket['00000001'].pendingSlot), true);
+
+  m.deps.stopSession = originalStop;
+  await m.patrol(T0, null, nowAt(T0));
+  assert.equal(m.alive.has(orphanPid), false);
+  assert.equal(m.codexLog.length, 1, '安全清理后才启动本代');
+});
+
+test('Codex orphan lookup failure retries without blocking other tasks', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [
+    makeTask({ id: '00000001', cron: cronAt(0, nowAt(T0)), prompt: '第一个任务' }),
+    makeTask({ id: '00000002', cron: cronAt(0, nowAt(T0)), prompt: '第二个任务' }),
+  ]);
+  m.deps.findHerdrOrphan = (ws, taskId) => {
+    if (taskId === '00000001') throw new Error('hc ls 暂时失败');
+    return null;
+  };
+
+  await m.patrol();
+  assert.equal(m.bucket['00000001'].fails, 1);
+  assert.equal(Number.isSafeInteger(m.bucket['00000001'].pendingSlot), true);
+  assert.deepEqual(m.codexLog.map((x) => x.prompt), ['第二个任务'],
+    '一个任务的 Herdr 查询失败不能阻断后续任务');
+  assert.ok(m.patrolLogs.some((line) => line.includes('hc ls 暂时失败')));
+
+  m.deps.findHerdrOrphan = () => null;
+  await m.patrol(T0, null, nowAt(T0));
+  assert.deepEqual(m.codexLog.map((x) => x.prompt), ['第二个任务', '第一个任务']);
+  assert.equal('pendingSlot' in m.bucket['00000001'], false);
+});
+
+test('Codex task edits invalidate delivery markers even while Claude is selected', async (t) => {
+  const m = await setupCodexMachine(t);
+  const task = makeTask({ cron: cronAt(0, nowAt(T0)), prompt: '修改前 prompt' });
+  writeTaskFile(m.WS, [task]);
+  await m.patrol();
+
+  writeJson(path.join(m.WS, '.claude', 'cron-up.json'), { executor: 'claude' });
+  await m.patrol(T0, [{ ...task, prompt: '修改后 prompt' }]);
+  assert.equal(m.bucket['00000001'].executor, 'codex', '尚未到 Claude 预热窗口');
+  assert.equal('deliveredSlot' in m.bucket['00000001'], false);
+
+  m.useCodex();
+  await m.patrol(T0, null, nowAt(T0));
+  assert.deepEqual(m.codexLog.map((x) => x.prompt), ['修改前 prompt', '修改后 prompt']);
+});
+
+test('Codex delivered state follows automatic task ID migration', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ id: '554e2879', cron: cronAt(0, nowAt(T0)) })]);
+  await m.patrol();
+  assert.equal(fileTasks(m)[0].id, '00000001');
+  assert.equal(Number.isSafeInteger(m.bucket['00000001'].deliveredSlot), true);
+  assert.equal('554e2879' in m.bucket, false);
+  await m.patrol(T0, null, nowAt(T0));
+  assert.equal(m.codexLog.length, 1);
+});
+
+test('Codex terminal is recycled when its task disappears', async (t) => {
+  const m = await setupCodexMachine(t);
+  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '删除后回收' })]);
+  await m.patrol();
+  const first = m.spawns[0];
+  await m.patrol(T0, []);
+  assert.equal(m.alive.has(first.rootPid), false);
+  assert.deepEqual(m.bucket, {});
+  assert.equal(m.codexLog.length, 1, '任务清空后不重新投递');
+});
+
+test('Codex delivered marker survives terminal exit in persisted state', async (t) => {
+  const m = await setupCodexMachine(t, { realDiscover: true });
+  writeTaskFile(m.WS, [makeTask({ cron: '* * * * *', prompt: '状态持久化' })]);
+  await m.patrol();
+  const first = m.spawns[0];
+  m.kill(first);
+  await m.patrol();
+  assert.equal(m.codexLog.length, 1, '终端退出不会让同一分钟重新投递');
+  const ent = m.state()[m.WS]['00000001'];
+  assert.equal(ent.executor, 'codex');
+  assert.equal(Number.isSafeInteger(ent.deliveredSlot), true);
+});
+
+test('Codex exit log prioritizes a newer pending slot over the old delivery marker', async (t) => {
+  const m = await setupCodexMachine(t, { realDiscover: true });
+  const task = makeTask({ cron: '* * * * *', prompt: '退出时仍有待投落点' });
+  writeTaskFile(m.WS, [task]);
+  const now = Date.now();
+  writeJson(m.deps.paths.statePath, { [m.WS]: { '00000001': {
+    executor: 'codex', pid: 4242, procStart: 'gone', herdr: 'codex-gone',
+    startedAt: Math.floor(now / 1000) - 120, sig: taskSig(task),
+    deliveredSlot: now - 120_000, pendingSlot: now - 60_000,
+  } } });
+
+  await m.patrol();
+  const exitLog = m.patrolLogs.find((line) => line.includes('会话退出'));
+  assert.ok(exitLog?.includes('仍有落点尚未完成终端投递'), m.patrolLogs.join('\n'));
+  assert.ok(!exitLog.includes('此前已完成终端投递'), exitLog);
+});
 
 // ---- 一任务一会话：核心场景 ----
 
@@ -295,7 +541,7 @@ test('invalid workspace model config blocks new spawns but not automatic mainten
   assert.equal(maintained.id, '00000001');
   assert.equal(maintained.permanent, true);
   assert.ok(m.patrolLogs.some((line) =>
-    line.includes('工作区模型配置无效') && line.includes('不会启动新的预热会话')));
+    line.includes('工作区配置无效') && line.includes('不会启动新的会话')));
 });
 
 test('cross-round reown refreshes process identity under the same session id', async (t) => {

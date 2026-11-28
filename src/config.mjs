@@ -113,7 +113,9 @@ export function loadConfig(file, opts = {}) {
 // claudeProcStart（认亲后回填）、startedAt、fails、cooldownUntil、
 // deadSince、notified、sig（任务内容签名，供 id 改号后的崩溃窗口认回）、
 // herdr（终端地址）、herdrTaskId（仅在与 taskId 不同时保存的旧任务标签）、
-// herdrActivity（界面内容哈希）与 herdrActivityAt（换代静默判断）。pid 为
+// herdrActivity（界面内容哈希）与 herdrActivityAt（换代静默判断）。Codex 条目
+// 另有 executor、pendingSlot（启动失败仍待投的毫秒落点）与 deliveredSlot（已
+// 完成终端投递的毫秒落点）；投递状态只用于去重，不表示任务执行结果。pid 为
 // null 的条目是「当场没拉起/冷却中」的合法形态；未认亲时 claude* 三字段缺省。
 function cleanEntry(raw, ws, taskId) {
   if (!isPlainObject(raw)) return null;
@@ -121,7 +123,7 @@ function cleanEntry(raw, ws, taskId) {
   const claudePid = parsePid(raw.claudePid);
   if (claudePid !== null) ent.claudePid = claudePid;
   for (const k of ['startedAt', 'cooldownUntil', 'fails', 'deadSince',
-    'herdrActivityAt']) {
+    'herdrActivityAt', 'pendingSlot', 'deliveredSlot']) {
     if (raw[k] === null || raw[k] === undefined) continue;
     try {
       ent[k] = lenientInt(raw[k]);
@@ -130,9 +132,10 @@ function cleanEntry(raw, ws, taskId) {
     }
   }
   for (const k of ['sessionId', 'procStart', 'claudeProcStart',
-    'herdr', 'herdrTaskId', 'herdrActivity', 'sig']) {
+    'herdr', 'herdrTaskId', 'herdrActivity', 'sig', 'executor']) {
     if (typeof raw[k] === 'string' && raw[k] !== '') ent[k] = raw[k];
   }
+  if (ent.executor !== 'codex') delete ent.executor;
   if (typeof raw.notified === 'boolean') ent.notified = raw.notified;
   return ent;
 }

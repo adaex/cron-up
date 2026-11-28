@@ -1,6 +1,6 @@
 # cron-up
 
-为 Claude Code 的 durable 定时任务按需预热独立交互会话
+为 Claude Code 的 durable 定时任务预热独立交互会话，或按工作区配置交给 Codex 到点投递
 
 ## 使用边界
 

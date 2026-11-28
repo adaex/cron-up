@@ -1,16 +1,17 @@
-// `cron-up list`：逐工作区列出任务的 cron 设定落点、节奏、类型、摘要与
-// 预热状态。
+// `cron-up list`：逐工作区列出任务的 cron 设定落点、节奏、类型、摘要、执行器
+// 与对应的 Claude 预热或 Codex 投递状态。
 
 import { deps, getOwn } from './internals.mjs';
 import { LEAD_SECONDS } from './constants.mjs';
 import { loadConfig, loadState, isCooling } from './config.mjs';
-import { taskKey, readWorkspaceConfig, configuredModel } from './tasks.mjs';
+import { taskKey, readWorkspaceConfig, configuredModel, configuredExecutor } from './tasks.mjs';
 import {
   clip,
   pad,
   dispWidth,
   displayPath,
   taskView,
+  codexDeliveryCovers,
   fmtMDHM,
 } from './display.mjs';
 
@@ -44,6 +45,15 @@ function warmTag(t, v, ent, liveSids, ws, cur) {
   return v.wanted ? '待预热' : '';
 }
 
+function codexTag(ent, cur, v) {
+  if (!ent || ent.executor !== 'codex') return '';
+  if (isCooling(ent, cur)) return '冷却中';
+  if (Number.isSafeInteger(ent.pendingSlot)) {
+    return (ent.fails ?? 0) > 0 ? `待投失败${ent.fails}次` : '待投递';
+  }
+  return codexDeliveryCovers(ent, v.nxt) ? '已投递' : '';
+}
+
 export async function cmdList(args) {
   const cfg = loadConfig(args?.config ?? deps.paths.configPath);
   const now = new Date();
@@ -65,16 +75,19 @@ export async function cmdList(args) {
     }
     if (tasks.length === 0) continue;
     const workspaceConfig = readWorkspaceConfig(ws);
+    const executor = configuredExecutor(workspaceConfig);
     const liveSids = deps.liveSessionIds(details, ws);
     const views = tasks.map((t) => {
-      // 带提前量：「待预热」标签与巡检的预热窗口同一口径。
+      // Claude 带提前量显示「待预热」；Codex 只展示实际投递记录。
       const v = taskView(t, now, LEAD_SECONDS * 1000);
       const key = taskKey(t);
+      const ent = key === null ? null : getOwn(state[ws], key);
       return {
         v,
         t,
         tag: key === null ? '无ID不调度'
-          : warmTag(t, v, getOwn(state[ws], key), liveSids, ws, cur),
+          : executor === 'codex' ? codexTag(ent, cur, v)
+            : warmTag(t, v, ent, liveSids, ws, cur),
       };
     });
     // 错过待补执行排最前，然后按下次时间升序，一年内无安排的垫底，无效
@@ -113,11 +126,12 @@ export async function cmdList(args) {
   const fixedW = 2 + statusW + 2 + kindW + 2 + cadW;
   for (const [ws, views, workspaceConfig] of blocks) {
     const configError = workspaceConfig.error;
+    const executor = configuredExecutor(workspaceConfig);
     const model = configuredModel(workspaceConfig);
     deps.print('');
     deps.print(clip(displayPath(ws), cols));
     if (configError) {
-      deps.print(clip(`  配置告警：修复前不会启动新的预热会话；${configError}`, cols));
+      deps.print(clip(`  配置告警：修复前不会启动新的会话；${configError}`, cols));
     }
     for (const { v, tag } of views) {
       let kind;
@@ -132,8 +146,12 @@ export async function cmdList(args) {
         cadence = v.cadence;
         summary = v.summary;
       }
-      // 给模型与预热标签预留宽度（含括号与间隔）；极窄屏摘要可以截到 0。
-      const tags = [model ? `模型 ${clip(model, 32)}` : '', tag].filter(Boolean);
+      // 给执行器、模型与投递标签预留宽度（含括号与间隔）；极窄屏摘要可以截到 0。
+      const tags = [
+        executor === 'codex' ? 'Codex' : '',
+        model ? `模型 ${clip(model, 32)}` : '',
+        tag,
+      ].filter(Boolean);
       const rawTagPart = tags.length ? ` [${tags.join('，')}]` : '';
       const tagPart = clip(rawTagPart, Math.max(0, cols - fixedW - 2));
       const summaryW = Math.max(0,

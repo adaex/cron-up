@@ -1,6 +1,6 @@
-// 无子命令时的总览页：一眼看清服务、配置、任务、预热会话与需要留意的
-// 事。它回答「现在一切正常吗」：除汇总现状外，还把巡检视角的异常集中成
-// 一个「需要留意」清单。
+// 无子命令时的总览页：一眼看清服务、配置、任务、Claude 预热、Codex 投递与
+// 需要留意的事。它回答「现在一切正常吗」：除汇总现状外，还把巡检视角的异常
+// 集中成一个「需要留意」清单。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -23,6 +23,7 @@ import {
   taskFileExists,
   taskKey,
   readWorkspaceConfig,
+  configuredExecutor,
 } from './tasks.mjs';
 import { serviceLine, launcherHealth } from './service.mjs';
 import { sessionDebugCommand } from './sessions.mjs';
@@ -32,6 +33,7 @@ import {
   pad,
   dispWidth,
   taskView,
+  codexDeliveryCovers,
   sessionAgeZh,
   elapsedZh,
   fmtMDHM,
@@ -73,9 +75,10 @@ function overviewTasks(cfg, cols, details, state) {
     nWs += 1;
     nTasks += tasks.length;
     const workspaceConfig = readWorkspaceConfig(ws);
+    const executor = configuredExecutor(workspaceConfig);
     if (workspaceConfig.error) {
-      alerts.push(`工作区模型配置无效：${workspaceConfig.error}；`
-        + '修复前不会启动新的预热会话');
+      alerts.push(`工作区配置无效：${workspaceConfig.error}；`
+        + '修复前不会启动新的会话');
     }
     const liveSids = deps.liveSessionIds(details, ws);
     let bad = 0;
@@ -91,15 +94,28 @@ function overviewTasks(cfg, cols, details, state) {
         bad += 1;
         continue;
       }
-      // 「最近」只按 cron 设定落点排序，不包装成实际投递承诺。
-      if (v.nxt && (!soonest || v.nxt.getTime() < soonest[0].getTime())) {
-        soonest = [v.nxt, ws, v.summary];
+      const ent = getOwn(state[ws], key);
+      // 已投递的过去落点不再作为「最近等待」展示；其他情况仍只按 cron 落点排序。
+      const deliveredCurrent = executor === 'codex'
+        && codexDeliveryCovers(ent, v.nxt);
+      if (v.nxt && !deliveredCurrent
+          && (!soonest || v.nxt.getTime() < soonest[0].getTime())) {
+        soonest = [v.nxt, ws, v.summary, executor];
+      }
+      if (executor === 'codex') {
+        if (Number.isSafeInteger(ent?.pendingSlot)
+            && !isCooling(ent, Math.floor(now.getTime() / 1000))) {
+          const failures = (ent.fails ?? 0) > 0
+            ? `近期已失败 ${ent.fails} 次；` : '';
+          alerts.push(`${ws} 任务 ${key} 的 Codex 终端投递尚未完成，`
+            + `${failures}请运行 ${sessionDebugCommand(ent)} 排查`);
+        }
+        continue;
       }
       if (!v.wanted) continue;
       // 窗口内任务：创建者会话还开着（任务铁定投进它）或我们的预热已在
       // 承接，都不是异常；否则按 entry 的冷却/失败状态给一条可执行的告
       // 警。
-      const ent = getOwn(state[ws], key);
       if (deps.creatorSessionAlive(t, liveSids) || entryHolds(ent, details, ws)) {
         continue;
       }
@@ -132,9 +148,10 @@ function overviewTasks(cfg, cols, details, state) {
     ? `任务：${nTasks} 个，分布在 ${nWs} 个工作区`
     : '任务：暂无');
   if (soonest) {
-    const [slot, ws, summary] = soonest;
+    const [slot, ws, summary, executor] = soonest;
     const delta = slot.getTime() - now.getTime();
-    const timing = delta >= 0 ? humanDelta(delta) : '设定时间已到，等待上游投递';
+    const timing = delta >= 0 ? humanDelta(delta)
+      : executor === 'codex' ? '设定时间已到，等待 Codex 投递' : '设定时间已到，等待上游投递';
     const line = `最近：${fmtMDHM(slot)}（${timing}） ${path.basename(ws)} · ${summary}`;
     deps.print(clip(line, cols));
   }
@@ -145,6 +162,7 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
   const alerts = [];
   const cur = Math.floor(Date.now() / 1000);
   const live = [];
+  const codexLive = [];
   const detached = [];
   const cooling = [];
   const dead = [];
@@ -155,16 +173,18 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
       if (isCooling(ent, cur)) {
         cooling.push([ws, taskId, ent]);
       } else if (deps.trackedAlive(ent)) {
-        live.push([ws, taskId, ent]);
+        (ent.executor === 'codex' ? codexLive : live).push([ws, taskId, ent]);
       } else if (sidAlive) {
         detached.push([ws, taskId, ent]);
-      } else {
+      } else if (ent.executor !== 'codex') {
         dead.push([ws, taskId]);
       }
     }
   }
+  const claudeCooling = cooling.filter(([, , ent]) => ent.executor !== 'codex');
+  const codexCooling = cooling.filter(([, , ent]) => ent.executor === 'codex');
   let tail = '';
-  if (cooling.length) tail += `，冷却 ${cooling.length} 个`;
+  if (claudeCooling.length) tail += `，冷却 ${claudeCooling.length} 个`;
   if (detached.length) tail += `，终端接管 ${detached.length} 个`;
   if (dead.length) tail += `，已失效 ${dead.length} 个`;
   const describe = ([ws, taskId, ent]) =>
@@ -179,6 +199,16 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
   } else {
     deps.print(`预热会话：无${tail ? `（${tail.slice(1)}）` : ''}`);
   }
+  if (codexLive.length || codexCooling.length) {
+    const codexTail = codexCooling.length ? `（冷却 ${codexCooling.length} 个）` : '';
+    if (codexLive.length) {
+      deps.print(`Codex 会话：${codexLive.length} 个：`
+        + clip(codexLive.map(describe).join('、'), Math.max(0, cols - 14))
+        + codexTail);
+    } else {
+      deps.print(`Codex 会话：无${codexTail}`);
+    }
+  }
   for (const [ws, taskId] of detached) {
     deps.print(`  · ${path.basename(ws)}/${taskId}：已在终端 --resume 接管，`
       + '巡检不再另拉；该会话关闭后任务恢复自动预热');
@@ -186,14 +216,19 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
   for (const [ws, taskId, ent] of cooling) {
     if (suppressCooling.has(`${ws}\0${taskId}`)) continue;
     const eta = cooldownEtaMinutes(ent, cur);
-    alerts.push(`${ws} 任务 ${taskId} 预热连续失败 ${ent.fails ?? '?'} 次，`
-      + `冷却中，约 ${eta} 分钟后自动重试`);
+    if (ent.executor === 'codex') {
+      alerts.push(`${ws} 任务 ${taskId} Codex 投递连续失败 ${ent.fails ?? '?'} 次，`
+        + `冷却中，约 ${eta} 分钟后自动重试`);
+    } else {
+      alerts.push(`${ws} 任务 ${taskId} 预热连续失败 ${ent.fails ?? '?'} 次，`
+        + `冷却中，约 ${eta} 分钟后自动重试`);
+    }
   }
   if (discovered !== null) {
-    for (const [ws, taskId, ent] of live) {
+    for (const [ws, taskId, ent] of [...live, ...codexLive]) {
       if (!discovered.has(ws)) {
         alerts.push(
-          `${ws} 任务 ${taskId} 的预热会话（pid ${ent.pid}）仍在运行，但该`
+          `${ws} 任务 ${taskId} 的后台会话（pid ${ent.pid}）仍在运行，但该`
           + '目录已不在巡检范围内（任务文件被删或已移出 roots），cron-up 不'
           + '会再回收它；不需要时请自行结束');
       }
@@ -203,7 +238,7 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
 }
 
 const COMMANDS = [
-  ['list', '列出所有扫描工作区的任务时间、模型配置与预热状态'],
+  ['list', '列出所有扫描工作区的任务时间、执行器与投递状态'],
   ['logs [会话片段] [-f]', '查看巡检日志或后台会话记录'],
   ['run', '立即手动巡检一轮'],
   ['install --roots ~/a,~/b', '更新扫描目录并重新安装（不带参数沿用有效配置）'],
@@ -213,8 +248,8 @@ export async function cmdOverview(args) {
   const cols = deps.terminalWidth();
   const v = packageVersion();
   deps.print(v === null
-    ? 'cron-up —— 为 Claude Code 定时任务按需预热交互会话'
-    : `cron-up ${v} —— 为 Claude Code 定时任务按需预热交互会话（一任务一会话）`);
+    ? 'cron-up —— Claude 预热与 Codex 到点投递'
+    : `cron-up ${v} —— Claude 预热与 Codex 到点投递`);
 
   const cfgPath = args?.config ?? deps.paths.configPath;
   let cfg = null;
@@ -246,8 +281,8 @@ export async function cmdOverview(args) {
   } else if (cfg === null) {
     deps.print('配置：缺失，运行 cron-up install 生成');
   } else {
-    deps.print(`巡检：每 ${INTERVAL_SECONDS} 秒一轮，周期任务提前 ${LEAD_SECONDS} `
-      + '秒进入预热窗口');
+    deps.print(`巡检：每 ${INTERVAL_SECONDS} 秒一轮；Claude 提前 ${LEAD_SECONDS} `
+      + '秒预热，Codex 按 cron 落点投递');
     if (info && info.interval !== null && info.interval !== undefined
         && info.interval !== INTERVAL_SECONDS) {
       alerts.push(`launchd 实际间隔 ${info.interval} 秒与当前版本的 `
@@ -292,6 +327,7 @@ export async function cmdOverview(args) {
     deps.print(`  cron-up ${pad(name, nameW)}  ${desc}`);
   }
   deps.print('');
+  deps.print('执行器：工作区 .claude/cron-up.json 的顶层 executor，默认 claude，可选 codex');
   deps.print('模型：工作区 .claude/cron-up.json 的顶层 model，统一用于该工作区新会话');
-  deps.print('      只影响之后新启动的预热会话');
+  deps.print('      只影响之后新启动的 Claude 或 Codex 会话');
 }

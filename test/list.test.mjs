@@ -65,6 +65,54 @@ test('missed one-shot is flagged', async (t) => {
   assert.ok(out.includes('已错过'));
 });
 
+test('Codex one-shot shows delivered and the same workspace model configuration', async (t) => {
+  const s = await setup(t);
+  writeJson(path.join(s.WS, '.claude', 'cron-up.json'), {
+    executor: 'codex', model: 'gpt-test',
+  });
+  const past = new Date(Date.now() - 86400_000);
+  const task = {
+    id: '00000001',
+    cron: `${past.getMinutes()} ${past.getHours()} ${past.getDate()} `
+      + `${past.getMonth() + 1} *`,
+    createdAt: past.getTime() - 3600_000,
+    recurring: false,
+    prompt: 'Codex 一次性任务',
+  };
+  const out = await s.render([task], {
+    state: { '00000001': {
+      executor: 'codex', pid: null, deliveredSlot: past.getTime(),
+    } },
+  });
+  assert.ok(out.includes('已投递'), out);
+  assert.ok(out.includes('[Codex，模型 gpt-test，已投递]'), out);
+  assert.ok(out.includes('已错过'), out, '时间列只表达设定时间已过，不重复投递状态');
+});
+
+test('Codex pending delivery shows its failure count without a Claude warmup tag', async (t) => {
+  const s = await setup(t);
+  writeJson(path.join(s.WS, '.claude', 'cron-up.json'), { executor: 'codex' });
+  const out = await s.render([makeTask()], {
+    state: { '00000001': {
+      executor: 'codex', pid: null, pendingSlot: Date.now(), fails: 2,
+    } },
+  });
+  assert.ok(out.includes('[Codex，待投失败2次]'), out);
+  assert.ok(!out.includes('待预热'), out);
+});
+
+test('Codex recurring task does not label the next slot with an older delivery', async (t) => {
+  const s = await setup(t);
+  writeJson(path.join(s.WS, '.claude', 'cron-up.json'), { executor: 'codex' });
+  const out = await s.render([makeTask({ cron: '0 0 * * *' })], {
+    state: { '00000001': {
+      executor: 'codex', pid: null, deliveredSlot: Date.now() - 3600_000,
+    } },
+  });
+  assert.ok(out.includes('Codex'), out);
+  assert.ok(!out.includes('已投递'), out);
+});
+
 test('unreadable file is reported as such', async (t) => {
   const s = await setup(t);
   fs.mkdirSync(path.join(s.WS, '.claude'), { recursive: true });
@@ -264,7 +312,7 @@ test('invalid workspace model config is visible in list', async (t) => {
   fs.writeFileSync(path.join(s.WS, '.claude', 'cron-up.json'), '{ broken');
   const out = await s.render([makeTask()]);
   assert.ok(out.includes('配置告警'));
-  assert.ok(out.includes('修复前不会启动新的预热会话'));
+  assert.ok(out.includes('修复前不会启动新的会话'));
 });
 
 // ---- 逐任务预热标签 ----

@@ -28,6 +28,9 @@ export function mockDeps(t) {
   deps.getHerdrTerminal = () => null;
   deps.listHerdrTerminals = () => [];
   deps.findHerdrOrphan = () => null;
+  deps.spawnCodexSession = () => {
+    throw new Error('测试未配置 spawnCodexSession 替身');
+  };
   deps.syncHerdrTaskId = (ent) => {
     delete ent.herdrTaskId;
     return null;

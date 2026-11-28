@@ -208,25 +208,25 @@ function createdAtDate(task) {
   return Number.isFinite(d.getTime()) ? d : null;
 }
 
+// 一次性任务创建后的首个已到落点；Claude 的错过判定与 Codex 的待投判定共用，
+// 避免创建时间边界和远跨度搜索规则在两处漂移。
+function firstOneShotSlot(cron, task, now) {
+  const created = createdAtDate(task);
+  if (!created) return null;
+  // 从创建时间向前搜到当前：要找的就是 created..now 之间的第一个触发点，
+  // 不封顶——远跨度或陈年一次性任务同样只算一次日历快进搜索。
+  const span = Math.floor((now.getTime() - created.getTime()) / MS_DAY) + 1;
+  const first = cron.nextAfter(new Date(created.getTime() - MS_MINUTE), span);
+  return first !== null && first.getTime() <= now.getTime() ? first : null;
+}
+
 // 此刻是否已需要会话：一次性任务错过待补，或周期任务处在落点之后、抖动
 // 投递之前的尾窗。不带任何前瞻——display 的「已错过」判定也按这个口径，
 // 未来落点子句不属于这里。
 function wantedNow(cron, task, now) {
   // 首次触发已过却仍在文件里：一次性任务意味着没有 REPL 运行时被错过
   // （重启/睡眠）。原生机制会在会话启动时补执行一次再删除它。
-  if (taskIsOneshot(task)) {
-    const created = createdAtDate(task);
-    if (!created) return false;
-    // 从创建时间向前搜到当前：要找的就是 created..now 之间的第一个触发
-    // 点，不封顶——「下个月某天」这类远跨度一次性任务错过时同样该补执行。
-    // 陈年条目也不贵：nextAfter 的日历快进按月跳，十年也只有百余次迭代。
-    const span = Math.floor((now.getTime() - created.getTime()) / MS_DAY) + 1;
-    const first = cron.nextAfter(
-      new Date(created.getTime() - MS_MINUTE),
-      span,
-    );
-    return first !== null && first.getTime() <= now.getTime();
-  }
+  if (taskIsOneshot(task)) return firstOneShotSlot(cron, task, now) !== null;
   // 周期任务：投递不是在落点，而是落点 + 按 id 确定的抖动（每日任务通常
   // 30 分）。落点已过、抖动投递时刻未到的这段「投递尾窗」里会话仍必须在
   // 场——不能按「下一次未来落点」提前换代，让本次触发漏跑。机制与窗口口径
@@ -257,6 +257,24 @@ function wantedWithin(cron, task, now, leadMs) {
 export function taskWanted(task, now, leadMs) {
   const cron = parseCronOrNone(task?.cron);
   return cron !== null && wantedWithin(cron, task, now, leadMs);
+}
+
+// Codex 由 cron-up 在巡检中直接投递，不使用 Claude 的提前窗口或 ID 抖动。
+// 周期任务只取本轮新到的最近落点：previousNow 所在分钟仍算本轮，允许同分钟
+// 的下一轮巡检补做启动失败重试；更早落点不因刚切换执行器而突然补投。首轮没
+// 有 previousNow 时只接受当前分钟。一次性任务沿用创建后的首个落点，由状态里
+// 的 deliveredSlot 去重，因此休眠后仍可补投。
+export function codexDeliverySlot(task, now, previousNow = null) {
+  const cron = parseCronOrNone(task?.cron);
+  if (cron === null) return null;
+  if (taskIsOneshot(task)) return firstOneShotSlot(cron, task, now);
+  const latest = cron.prevAtOrBefore(now, TAIL_WINDOW_DAYS);
+  if (latest === null) return null;
+  const baseline = previousNow instanceof Date
+    && Number.isFinite(previousNow.getTime()) ? previousNow : now;
+  const minute = new Date(baseline.getTime());
+  minute.setSeconds(0, 0);
+  return latest.getTime() >= minute.getTime() ? latest : null;
 }
 
 // 周期任务在指定毫秒时刻之后的下一次预热起点。严格取该时刻之后的下一个
