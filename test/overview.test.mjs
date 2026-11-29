@@ -64,9 +64,9 @@ test('empty world renders cleanly', async (t) => {
   assert.ok(out.includes('cron-up'));
   assert.ok(out.includes('launchd 已加载'));
   assert.ok(out.includes('任务：暂无'));
-  assert.ok(out.includes('预热会话：无'));
+  assert.ok(out.includes('任务会话：无'));
   assert.ok(out.includes('常用命令'));
-  assert.ok(out.includes('列出所有扫描工作区的任务时间、执行器与投递状态'));
+  assert.ok(out.includes('列出所有扫描工作区的任务时间、执行器与运行状态'));
   assert.ok(out.includes('模型：工作区 .claude/cron-up.json'));
   assert.ok(out.includes('执行器：工作区 .claude/cron-up.json'));
   assert.ok(out.includes('默认 claude，可选 codex'));
@@ -135,7 +135,7 @@ test('wanted task without a warm entry is an alert', async (t) => {
   assert.ok(!out.includes('近期已失败'));
 });
 
-test('Codex workspace shows its own session and never asks for Claude warmup', async (t) => {
+test('Codex workspace shares the task session summary and never asks for Claude warmup', async (t) => {
   const s = await setup(t);
   const ws = path.join(s.tmp, 'codex-ws');
   fs.mkdirSync(ws, { recursive: true });
@@ -147,9 +147,11 @@ test('Codex workspace shows its own session and never asks for Claude warmup', a
       startedAt: Math.floor(Date.now() / 1000), deliveredSlot: Date.now(),
     } },
   });
-  assert.ok(out.includes('Codex 会话：1 个'), out);
+  assert.ok(out.includes('任务会话：1 个（Codex 1 个）'), out);
+  assert.ok(out.includes('codex-ws/00000001（Codex，pid'), out);
   assert.ok(!out.includes('下轮巡检会自动启动预热'), out);
-  assert.ok(!out.includes('预热会话：1 个'), out);
+  assert.ok(!out.includes('预热会话：'), out);
+  assert.ok(!out.includes('Codex 会话：'), out);
 
   const pending = await s.render([soonOneshot()], {
     [ws]: { '00000001': {
@@ -173,8 +175,27 @@ test('Codex workspace shows its own session and never asks for Claude warmup', a
       cooldownUntil: Math.floor(Date.now() / 1000) + 900,
     } },
   });
-  assert.ok(cooling.includes('Codex 会话：无（冷却 1 个）'), cooling);
-  assert.ok(!cooling.includes('预热会话：无（冷却 1 个）'), cooling);
+  assert.ok(cooling.includes('任务会话：无（冷却 1 个）'), cooling);
+});
+
+test('Claude and Codex sessions share one summary', async (t) => {
+  const s = await setup(t);
+  const startedAt = Math.floor(Date.now() / 1000);
+  const out = await s.render(null, {
+    [WS]: {
+      '00000001': {
+        pid: process.pid, procStart: 'self-start', startedAt,
+      },
+      '00000002': {
+        executor: 'codex', pid: process.pid, procStart: 'self-start', startedAt,
+      },
+    },
+  });
+  assert.ok(out.includes('任务会话：2 个（Claude 1 个、Codex 1 个）'), out);
+  assert.ok(out.includes('x/00000001（Claude，pid'), out);
+  assert.ok(out.includes('x/00000002（Codex，pid'), out);
+  assert.ok(!out.includes('预热会话：'), out);
+  assert.ok(!out.includes('Codex 会话：'), out);
 });
 
 test('wanted task with live creator session is not an alert', async (t) => {
@@ -195,7 +216,7 @@ test('wanted task already held by a tracked warm entry is not an alert', async (
     } },
   });
   assert.ok(!out.includes('下轮巡检会自动启动预热'));
-  assert.ok(out.includes('预热会话：1 个'));
+  assert.ok(out.includes('任务会话：1 个'));
 });
 
 test('wanted task surfaces recent fail count', async (t) => {
@@ -270,7 +291,7 @@ test('corrupt config renders the whole page', async (t) => {
   fs.writeFileSync(s.cfgPath, '{ not valid json');
   const out = await s.render();
   assert.ok(out.includes('配置：无法生效'));
-  assert.ok(out.includes('预热会话：无'));
+  assert.ok(out.includes('任务会话：无'));
   assert.ok(out.includes('常用命令'));
 });
 
@@ -353,7 +374,7 @@ test('live warmups show task id, pid and age; dead entries counted', async (t) =
       '00000002': { pid: null, fails: 1 },
     },
   });
-  assert.ok(out.includes('预热会话：1 个'));
+  assert.ok(out.includes('任务会话：1 个'));
   assert.ok(out.includes('/00000001'));
   assert.ok(out.includes(`pid ${me}`));
   assert.ok(out.includes('已运行 10 分钟'));
@@ -365,7 +386,7 @@ test('hand-edited state types render without crashing', async (t) => {
   const out = await s.render(null, {
     [WS]: { '00000001': { pid: '123', fails: 1, cooldownUntil: 'abc' } },
   });
-  assert.ok(out.includes('预热会话：'));
+  assert.ok(out.includes('任务会话：'));
 });
 
 test('fresh heartbeat shows last-run time without stale alert', async (t) => {

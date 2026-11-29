@@ -162,7 +162,6 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
   const alerts = [];
   const cur = Math.floor(Date.now() / 1000);
   const live = [];
-  const codexLive = [];
   const detached = [];
   const cooling = [];
   const dead = [];
@@ -173,7 +172,7 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
       if (isCooling(ent, cur)) {
         cooling.push([ws, taskId, ent]);
       } else if (deps.trackedAlive(ent)) {
-        (ent.executor === 'codex' ? codexLive : live).push([ws, taskId, ent]);
+        live.push([ws, taskId, ent]);
       } else if (sidAlive) {
         detached.push([ws, taskId, ent]);
       } else if (ent.executor !== 'codex') {
@@ -181,34 +180,29 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
       }
     }
   }
-  const claudeCooling = cooling.filter(([, , ent]) => ent.executor !== 'codex');
-  const codexCooling = cooling.filter(([, , ent]) => ent.executor === 'codex');
-  let tail = '';
-  if (claudeCooling.length) tail += `，冷却 ${claudeCooling.length} 个`;
-  if (detached.length) tail += `，终端接管 ${detached.length} 个`;
-  if (dead.length) tail += `，已失效 ${dead.length} 个`;
-  const describe = ([ws, taskId, ent]) =>
-    `${path.basename(ws)}/${taskId}（pid ${ent.pid}，已运行 `
-    + `${sessionAgeZh(ent.startedAt ?? cur, cur)}）`;
-  if (live.length) {
-    const head = '预热会话：';
-    const avail = cols - dispWidth(head) - dispWidth(tail)
-      - (tail ? dispWidth('（）') : 0);
-    const desc = clip(live.map(describe).join('、'), Math.max(0, avail));
-    deps.print(`${head}${live.length} 个：${desc}${tail ? `（${tail.slice(1)}）` : ''}`);
-  } else {
-    deps.print(`预热会话：无${tail ? `（${tail.slice(1)}）` : ''}`);
-  }
-  if (codexLive.length || codexCooling.length) {
-    const codexTail = codexCooling.length ? `（冷却 ${codexCooling.length} 个）` : '';
-    if (codexLive.length) {
-      deps.print(`Codex 会话：${codexLive.length} 个：`
-        + clip(codexLive.map(describe).join('、'), Math.max(0, cols - 14))
-        + codexTail);
-    } else {
-      deps.print(`Codex 会话：无${codexTail}`);
-    }
-  }
+  const codexCount = live.filter(([, , ent]) => ent.executor === 'codex').length;
+  const claudeCount = live.length - codexCount;
+  // 两种执行器共用一张会话汇总；预热与投递的差异留在逐任务状态里。
+  const executorSummary = [
+    claudeCount ? `Claude ${claudeCount} 个` : '',
+    codexCount ? `Codex ${codexCount} 个` : '',
+  ].filter(Boolean).join('、');
+  const stateSummary = [
+    cooling.length ? `冷却 ${cooling.length} 个` : '',
+    detached.length ? `终端接管 ${detached.length} 个` : '',
+    dead.length ? `已失效 ${dead.length} 个` : '',
+  ].filter(Boolean).join('，');
+  const tail = [executorSummary, stateSummary].filter(Boolean).join('，');
+  const tailPart = tail ? `（${tail}）` : '';
+  const describe = ([ws, taskId, ent]) => {
+    const executorName = ent.executor === 'codex' ? 'Codex' : 'Claude';
+    return `${path.basename(ws)}/${taskId}（${executorName}，pid ${ent.pid}，已运行 `
+      + `${sessionAgeZh(ent.startedAt ?? cur, cur)}）`;
+  };
+  const head = live.length
+    ? `任务会话：${live.length} 个${tailPart}：`
+    : `任务会话：无${tailPart}`;
+  deps.print(clip(`${head}${live.map(describe).join('、')}`, cols));
   for (const [ws, taskId] of detached) {
     deps.print(`  · ${path.basename(ws)}/${taskId}：已在终端 --resume 接管，`
       + '巡检不再另拉；该会话关闭后任务恢复自动预热');
@@ -225,7 +219,7 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
     }
   }
   if (discovered !== null) {
-    for (const [ws, taskId, ent] of [...live, ...codexLive]) {
+    for (const [ws, taskId, ent] of live) {
       if (!discovered.has(ws)) {
         alerts.push(
           `${ws} 任务 ${taskId} 的后台会话（pid ${ent.pid}）仍在运行，但该`
@@ -238,7 +232,7 @@ function overviewSessions(cols, state, details, suppressCooling, discovered) {
 }
 
 const COMMANDS = [
-  ['list', '列出所有扫描工作区的任务时间、执行器与投递状态'],
+  ['list', '列出所有扫描工作区的任务时间、执行器与运行状态'],
   ['logs [会话片段] [-f]', '查看巡检日志或后台会话记录'],
   ['run', '立即手动巡检一轮'],
   ['install --roots ~/a,~/b', '更新扫描目录并重新安装（不带参数沿用有效配置）'],
@@ -309,7 +303,7 @@ export async function cmdOverview(args) {
     alerts.push(...overviewSessions(cols, state, details, coolingWarned, found));
   }
 
-  // 未安装/配置损坏时也可能有残留预热会话，照常展示（没有 discovered
+  // 未安装/配置损坏时也可能有残留任务会话，照常展示（没有 discovered
   // 上下文，不做「移出 roots」告警）。
   if (cfg === null || cfgError !== null) {
     alerts.push(...overviewSessions(cols, state, details, new Set(), null));

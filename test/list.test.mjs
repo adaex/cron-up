@@ -65,7 +65,7 @@ test('missed one-shot is flagged', async (t) => {
   assert.ok(out.includes('已错过'));
 });
 
-test('Codex one-shot shows delivered and the same workspace model configuration', async (t) => {
+test('Codex configuration appears in the workspace header, not the delivered tag', async (t) => {
   const s = await setup(t);
   writeJson(path.join(s.WS, '.claude', 'cron-up.json'), {
     executor: 'codex', model: 'gpt-test',
@@ -84,20 +84,24 @@ test('Codex one-shot shows delivered and the same workspace model configuration'
       executor: 'codex', pid: null, deliveredSlot: past.getTime(),
     } },
   });
-  assert.ok(out.includes('已投递'), out);
-  assert.ok(out.includes('[Codex，模型 gpt-test，已投递]'), out);
+  const row = s.lines.find((line) => line.includes('Codex 一次性任务'));
+  assert.ok(out.includes(`${s.WS}  ·  Codex / gpt-test`), out);
+  assert.ok(row.endsWith('[已投递]'), out);
+  assert.ok(!row.includes('模型'), out);
   assert.ok(out.includes('已错过'), out, '时间列只表达设定时间已过，不重复投递状态');
 });
 
 test('Codex pending delivery shows its failure count without a Claude warmup tag', async (t) => {
   const s = await setup(t);
   writeJson(path.join(s.WS, '.claude', 'cron-up.json'), { executor: 'codex' });
-  const out = await s.render([makeTask()], {
+  const out = await s.render([makeTask({ prompt: 'Codex 待投任务' })], {
     state: { '00000001': {
       executor: 'codex', pid: null, pendingSlot: Date.now(), fails: 2,
     } },
   });
-  assert.ok(out.includes('[Codex，待投失败2次]'), out);
+  const row = s.lines.find((line) => line.includes('Codex 待投任务'));
+  assert.ok(out.includes(`${s.WS}  ·  Codex`), out);
+  assert.ok(row.endsWith('[待投失败2次]'), out);
   assert.ok(!out.includes('待预热'), out);
 });
 
@@ -177,6 +181,7 @@ test('each task gets its own row under a home-relative workspace path', async (t
     makeTask({ id: '00000002', cron: '0 10 * * 0', prompt: '  周报任务：\n   做一些事' }),
   ]);
   assert.ok(out.includes('共 1 个工作区、2 个定时任务'));
+  assert.ok(out.includes('~/ws  ·  Claude'), '默认 Claude 也在块首明确显示');
   assert.ok(out.includes('~/ws'), '块首用 ~ 缩写家目录');
   assert.ok(!out.includes(s.WS), '展示输出不再重复完整家目录');
   assert.ok(out.includes('群人数每日定时任务：执行某脚本'));
@@ -217,15 +222,18 @@ test('task without an id stays visible and is marked as unschedulable', async (t
   assert.ok(!out.includes('待预热'), out);
 });
 
-test('permanent recurring is labeled', async (t) => {
+test('permanent is maintained internally but stays out of the task kind', async (t) => {
   const s = await setup(t);
   const out = await s.render([
     makeTask({ id: '00000001', cron: '5 0 * * *', prompt: '长期任务' }),
     makeTask({ id: '00000002', cron: '0 10 * * 0', prompt: '普通周期',
       permanent: false }),
   ]);
-  assert.ok(out.includes('周期·永久'));
-  assert.ok(out.includes('普通周期'));
+  const first = s.lines.find((line) => line.includes('长期任务'));
+  const second = s.lines.find((line) => line.includes('普通周期'));
+  assert.ok(!out.includes('周期·永久'));
+  assert.ok(first.includes('周期'), out);
+  assert.ok(second.includes('周期'), out);
 });
 
 test('status shows the cron slot rather than a predicted delivery time', async (t) => {
@@ -271,7 +279,7 @@ test('maintained daily and weekly tasks show their cron slots', async (t) => {
   assert.ok(out.includes('20:07'), out);
 });
 
-test('model tags show the same workspace default for every task', async (t) => {
+test('workspace executor and model appear once in the header', async (t) => {
   const s = await setup(t);
   writeJson(path.join(s.WS, '.claude', 'cron-up.json'), {
     model: 'claude-opus-5-5',
@@ -280,10 +288,20 @@ test('model tags show the same workspace default for every task', async (t) => {
     makeTask({ id: '00000001', prompt: '任务甲' }),
     makeTask({ id: '00000002', prompt: '任务乙' }),
   ]);
-  const first = s.lines.find((line) => line.includes('任务甲'));
-  const second = s.lines.find((line) => line.includes('任务乙'));
-  assert.ok(first.includes('模型 claude-opus-5-5'), out);
-  assert.ok(second.includes('模型 claude-opus-5-5'), out);
+  assert.ok(out.includes(`${s.WS}  ·  Claude / claude-opus-5-5`), out);
+  assert.equal(s.lines.filter((line) => line.includes('claude-opus-5-5')).length, 1, out);
+});
+
+test('workspace metadata does not consume task summary width', async (t) => {
+  const s = await setup(t);
+  s.deps.terminalWidth = () => 80;
+  writeJson(path.join(s.WS, '.claude', 'cron-up.json'), {
+    executor: 'codex', model: 'gpt-6.2-sol',
+  });
+  const prompt = '每日游戏任务，结果分别推送到统一群';
+  const out = await s.render([makeTask({ prompt })]);
+  const row = s.lines.find((line) => line.includes('每日游戏任务'));
+  assert.ok(row.includes(prompt), out);
 });
 
 test('model and warm tags still respect the narrow terminal floor', async (t) => {

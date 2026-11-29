@@ -1,5 +1,5 @@
-// `cron-up list`：逐工作区列出任务的 cron 设定落点、节奏、类型、摘要、执行器
-// 与对应的 Claude 预热或 Codex 投递状态。
+// `cron-up list`：块首显示工作区执行器与模型；任务行列出 cron 设定落点、
+// 节奏、类型、摘要与对应的 Claude 预热或 Codex 投递状态。
 
 import { deps, getOwn } from './internals.mjs';
 import { LEAD_SECONDS } from './constants.mjs';
@@ -120,7 +120,7 @@ export async function cmdList(args) {
   // 列宽从全部实际文案动态算；cadence 是截断列，取固定上限。
   const statusW = Math.max(11,
     ...blocks.flatMap(([, views]) => views.map(({ v }) => dispWidth(statusText(v)))));
-  const kindW = Math.max(...['一次性', '周期', '周期·永久'].map(dispWidth)) + 1;
+  const kindW = Math.max(...['一次性', '周期'].map(dispWidth)) + 1;
   const cadW = 16;
   // 固定列："  " status "  " kind "  " cadence "  " summary ["  " tag]。
   const fixedW = 2 + statusW + 2 + kindW + 2 + cadW;
@@ -128,8 +128,11 @@ export async function cmdList(args) {
     const configError = workspaceConfig.error;
     const executor = configuredExecutor(workspaceConfig);
     const model = configuredModel(workspaceConfig);
+    const executorName = executor === 'codex' ? 'Codex' : 'Claude';
+    const modelPart = model ? ` / ${model}` : '';
     deps.print('');
-    deps.print(clip(displayPath(ws), cols));
+    // 执行器与模型是工作区配置，只在块首出现一次；任务行只放动态状态。
+    deps.print(clip(`${displayPath(ws)}  ·  ${executorName}${modelPart}`, cols));
     if (configError) {
       deps.print(clip(`  配置告警：修复前不会启动新的会话；${configError}`, cols));
     }
@@ -142,17 +145,12 @@ export async function cmdList(args) {
         cadence = '—';
         summary = `原字段值：${JSON.stringify(v.expr)}；${v.summary}`;
       } else {
-        kind = v.permanent ? '周期·永久' : v.kind;
+        kind = v.kind;
         cadence = v.cadence;
         summary = v.summary;
       }
-      // 给执行器、模型与投递标签预留宽度（含括号与间隔）；极窄屏摘要可以截到 0。
-      const tags = [
-        executor === 'codex' ? 'Codex' : '',
-        model ? `模型 ${clip(model, 32)}` : '',
-        tag,
-      ].filter(Boolean);
-      const rawTagPart = tags.length ? ` [${tags.join('，')}]` : '';
+      // 给动态状态标签预留宽度（含括号与间隔）；极窄屏摘要可以截到 0。
+      const rawTagPart = tag ? ` [${tag}]` : '';
       const tagPart = clip(rawTagPart, Math.max(0, cols - fixedW - 2));
       const summaryW = Math.max(0,
         cols - fixedW - 2 - dispWidth(tagPart));

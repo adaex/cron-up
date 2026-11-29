@@ -15,10 +15,7 @@ import {
   TaskFileChanged,
 } from '../src/tasks.mjs';
 import { minTaskIdMaxN } from '../src/cron.mjs';
-import { taskView } from '../src/display.mjs';
 import { mockDeps, mkTmp, readJson } from '../test-support/helpers.mjs';
-
-const NOW = new Date(2026, 8, 20, 15, 47);
 
 function taskDir(t) {
   const tmp = mkTmp(t);
@@ -206,15 +203,6 @@ test('concurrent change mid-update is not clobbered', (t) => {
   assert.throws(() => maintain(file), TaskFileChanged);
   assert.deepEqual(readJson(file), { tasks: [{ id: '00000009' }] });
   assert.equal(fs.existsSync(`${file}.cron-up-tmp`), false);
-});
-
-test('task view exposes the permanent flag', () => {
-  const base = { cron: '5 0 * * *', prompt: 'x', createdAt: 0 };
-  assert.equal(taskView({ ...base, recurring: true, permanent: true }, NOW)
-    .permanent, true);
-  assert.equal(taskView({ ...base, recurring: true }, NOW).permanent, false);
-  assert.equal(taskView({ ...base, recurring: false, permanent: true }, NOW)
-    .permanent, false);
 });
 
 // ---- 周期任务 id 改小：无条件、幂等且不碰一次性任务 ----

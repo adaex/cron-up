@@ -97,7 +97,6 @@ export function taskView(task, now, leadMs) {
       valid: false,
       expr,
       summary: taskSummary(task),
-      permanent: false,
       wanted: null,
     };
   }
@@ -115,7 +114,6 @@ export function taskView(task, now, leadMs) {
     nxt: missed ? null : slot,
     missed,
     kind: oneshot ? '一次性' : '周期',
-    permanent: Boolean(task.permanent) && !oneshot,
     cadence: String(expr),
     summary: taskSummary(task),
     // wanted 恒为 null 或布尔：没传 leadMs（不问）与 cron 无效（问不了）
