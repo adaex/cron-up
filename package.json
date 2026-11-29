@@ -1,6 +1,6 @@
 {
   "name": "cron-up",
-  "version": "26.11.45",
+  "version": "26.11.46",
   "description": "为 Claude Code 定时任务预热，或按工作区交给 Codex 到点投递",
   "type": "module",
   "bin": {
