@@ -3,10 +3,10 @@
 // 配置文件只有 roots 一个字段：巡检间隔、提前量、扫描深度、续期、周期任务
 // id 改小与任务归属盖印都是不可关闭的唯一行为（见 README），常量化在本文件。
 export const DEFAULT_CONFIG = {
-  // 默认只扫本人的三个任务制容器，不扫整个家目录——他人可写仓库里的周期
+  // 默认只扫本人的两个任务容器（~/space、~/tasks），不扫整个家目录——他人可写仓库里的周期
   // 任务会被自动续期永久化，默认范围必须是用户完全掌控的领地（见 README
   // 「安全与自动修改」）。其他布局用 cron-up install --roots 覆盖；目录不存在则跳过。
-  roots: ['~/space', '~/workspace', '~/tasks'],
+  roots: ['~/space', '~/tasks'],
 };
 
 // 所有后台任务会话共用固定 space ID。cron-up 只通过 hc 操作 Core，不调用 App
