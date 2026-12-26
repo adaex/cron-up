@@ -1,0 +1,316 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/adaex/cron-up/internal/display"
+)
+
+const (
+	space     = "cron-tasks"
+	anchorDir = "/tmp/cron-tasks"
+)
+
+type terminal struct {
+	Address, State, Cwd string
+	Pid                 int
+	CreatedMS           int64 `json:"created_ms"`
+	Labels              map[string]string
+	Status              struct{ State, App string }
+	Foreground          struct {
+		Name string
+		Pid  int
+	}
+}
+type entry struct {
+	Pid         int    `json:"pid,omitempty"`
+	Start       string `json:"procStart,omitempty"`
+	Address     string `json:"herdr,omitempty"`
+	Started     int64  `json:"startedAt,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
+	ClaudePid   int    `json:"claudePid,omitempty"`
+	ClaudeStart string `json:"claudeProcStart,omitempty"`
+	Fails       int    `json:"fails,omitempty"`
+	Cooldown    int64  `json:"cooldownUntil,omitempty"`
+	Executor    string `json:"executor,omitempty"`
+}
+type state map[string]map[string]*entry
+
+func command(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "LANG=C")
+	data, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%s 超时", name)
+	}
+	if e, ok := err.(*exec.ExitError); ok {
+		return nil, fmt.Errorf("%s %w %s", name, err, strings.TrimSpace(string(e.Stderr)))
+	}
+	return data, err
+}
+
+type herdr struct {
+	path string
+}
+
+func (h herdr) call(dst any, args ...string) error {
+	data, err := command(h.path, args...)
+	if err != nil {
+		return err
+	}
+	if dst == nil {
+		return nil
+	}
+	return json.Unmarshal(data, dst)
+}
+
+type summary struct{ Address, Cwd, State, Status, Where string }
+
+func (h herdr) list(key, value string) ([]summary, error) {
+	var r struct{ Terminals []summary }
+	if err := h.call(&r, "ls", "--json", "--label", key+"="+value); err != nil {
+		return nil, err
+	}
+	if r.Terminals == nil {
+		return nil, errors.New("hc ls 返回异常")
+	}
+	return r.Terminals, nil
+}
+
+func (h herdr) get(addr string) (terminal, error) {
+	var t terminal
+	if addr == "" || strings.HasPrefix(addr, "-") || strings.Contains(addr, "/") {
+		return t, errors.New("终端地址无效")
+	}
+	if err := h.call(&t, "get", "--json", addr); err != nil {
+		return t, err
+	}
+	if t.Address != addr || t.State != "live" || t.Pid < 2 || t.Labels == nil {
+		return t, fmt.Errorf("无法确认终端 %s 身份", addr)
+	}
+	return t, nil
+}
+func (t terminal) matches(dir, id string) bool {
+	if t.Labels["herdr.space"] != space || canonical(t.Cwd) != canonical(dir) {
+		return false
+	}
+	if id == "" {
+		return t.Labels["cron-up-anchor"] == "1" && t.Labels["herdr.tab"] == "cron-tasks-anchor"
+	}
+	return t.Labels["cron-up"] == id && t.Labels["cron-up-anchor"] == ""
+}
+func fingerprint(pid int) (string, error) {
+	if pid < 2 {
+		return "", errors.New("PID 无效")
+	}
+	b, err := command("/bin/ps", "-p", strconv.Itoa(pid), "-o", "lstart=")
+	if err != nil {
+		return "", err
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return "", errors.New("无法识别进程启动时间")
+	}
+	return s, nil
+}
+
+func (t terminal) record() (*entry, error) {
+	start, err := fingerprint(t.Pid)
+	if err != nil {
+		return nil, err
+	}
+	return &entry{Pid: t.Pid, Address: t.Address, Start: start, Started: t.CreatedMS / 1000}, nil
+}
+func (h herdr) check(e *entry, dir, id string) (terminal, error) {
+	t, err := h.get(e.Address)
+	if err != nil {
+		return t, err
+	}
+	if !t.matches(dir, id) || t.Pid != e.Pid || e.Start == "" {
+		return t, errors.New("终端身份不符")
+	}
+	stamp, err := fingerprint(t.Pid)
+	if err != nil || stamp != e.Start {
+		return t, errors.New("终端进程已变化")
+	}
+	return t, nil
+}
+func (h herdr) stop(e *entry, dir, id string, stalled bool) error {
+	t, err := h.check(e, dir, id)
+	if err != nil {
+		return err
+	}
+	switch t.Status.State {
+	case "idle", "done", "blocked":
+		if t.Status.App != "claude-code" {
+			return errors.New("前台不再是 Claude Code")
+		}
+	case "":
+		if !stalled || t.Foreground.Pid != e.Pid || t.Foreground.Name != "zsh" {
+			return errors.New("终端状态未知")
+		}
+	default:
+		return errors.New("终端忙碌或状态未知")
+	}
+	var killed terminal
+	if err := h.call(&killed, "kill", "--json", e.Address); err != nil {
+		return err
+	}
+	if killed.State != "finished" {
+		return fmt.Errorf("终端 %s 未退出", e.Address)
+	}
+	return nil
+}
+
+func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'" }
+func launchLine(model, prompt string) string {
+	line := "claude"
+	if model != "" {
+		line += " --model " + quote(model)
+	}
+	if title := display.Title(prompt); title != "" {
+		line += " --name " + quote(title)
+	}
+	return line
+}
+
+func (h herdr) start(dir, id, line string) (*entry, error) {
+	args := []string{"run", "--json", "--bg", "--no-parent", "--cwd", dir, "--label", "herdr.space=" + space}
+	if id == "" {
+		args = append(args, "--label", "cron-up-anchor=1", "--label", "herdr.tab=cron-tasks-anchor")
+	} else {
+		args = append(args, "--label", "cron-up="+id)
+	}
+	var launched struct{ Address string }
+	if err := h.call(&launched, append(args, "/bin/zsh")...); err != nil {
+		return nil, err
+	}
+	t, err := h.get(launched.Address)
+	if err != nil {
+		return nil, err
+	}
+	if !t.matches(dir, id) {
+		return nil, fmt.Errorf("新终端 %s 标签或路径不符", launched.Address)
+	}
+	e, err := t.record()
+	if err != nil {
+		return nil, err
+	}
+	// A send timeout can mean the command did arrive. Keep its identity for recovery.
+	if err := h.call(nil, "send", t.Address, line); err != nil {
+		return e, err
+	}
+	return e, nil
+}
+
+func (h herdr) anchor() error {
+	list, err := h.list("cron-up-anchor", "1")
+	if err != nil {
+		return err
+	}
+	for _, item := range list {
+		t, err := h.get(item.Address)
+		if err != nil {
+			return err
+		}
+		if t.matches(anchorDir, "") {
+			return nil
+		}
+	}
+	if err := os.Mkdir(anchorDir, 0700); err != nil && !os.IsExist(err) {
+		return err
+	}
+	info, err := os.Lstat(anchorDir)
+	if err != nil || !info.IsDir() || info.Mode().Perm()&0022 != 0 || info.Sys().(*syscall.Stat_t).Uid != uint32(os.Getuid()) {
+		return errors.New("命名终端目录不可用")
+	}
+	_, err = h.start(anchorDir, "", "printf '\\033]0;%s\\a' cron-tasks-anchor")
+	return err
+}
+
+type session struct {
+	Pid                  int
+	SessionID, Cwd, Kind string
+	Start                string `json:"procStart"`
+}
+type process struct {
+	parent int
+	name   string
+}
+
+func processes() (map[int]process, error) {
+	b, err := command("/bin/ps", "-axo", "pid=,ppid=,comm=")
+	if err != nil {
+		return nil, err
+	}
+	table := map[int]process{}
+	for line := range strings.SplitSeq(string(b), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			continue
+		}
+		pid, _ := strconv.Atoi(f[0])
+		ppid, _ := strconv.Atoi(f[1])
+		table[pid] = process{ppid, filepath.Base(strings.Join(f[2:], " "))}
+	}
+	if len(table) == 0 {
+		return nil, errors.New("无法读取进程表")
+	}
+	return table, nil
+}
+
+func registrations(dir string) (map[int][]session, error) {
+	files, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return map[int][]session{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	table, err := processes()
+	if err != nil {
+		return nil, err
+	}
+	byRoot := map[int][]session{}
+	for _, f := range files {
+		if !strings.HasSuffix(f.Name(), ".json") || !f.Type().IsRegular() {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(dir, f.Name()))
+		var s session
+		if err != nil || json.Unmarshal(data, &s) != nil || s.Kind != "interactive" || s.Pid < 2 || s.Start == "" || s.SessionID == "" || !filepath.IsAbs(s.Cwd) {
+			continue
+		}
+		if f.Name() != strconv.Itoa(s.Pid)+".json" || !strings.Contains(strings.ToLower(table[s.Pid].name), "claude") {
+			continue
+		}
+		// The registry stamp belongs to Claude, not the root shell. Claude may use UTC.
+		stamp, err := fingerprint(s.Pid)
+		if err != nil {
+			continue
+		}
+		when, err := time.ParseInLocation(time.ANSIC, stamp, time.Local)
+		if s.Start != stamp && (err != nil || s.Start != when.UTC().Format(time.ANSIC)) {
+			continue
+		}
+		s.Cwd = canonical(s.Cwd)
+		pid := s.Pid
+		for i := 0; pid > 1 && i < 64; i++ {
+			byRoot[pid] = append(byRoot[pid], s)
+			pid = table[pid].parent
+		}
+	}
+	return byRoot, nil
+}

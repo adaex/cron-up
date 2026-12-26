@@ -1,0 +1,193 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// This executable is also the isolated "claude" child in the process-tree test.
+func TestLocalClient(t *testing.T) {
+	if os.Getenv("CRON_UP_TEST_CHILD") == "1" {
+		time.Sleep(20 * time.Second)
+	}
+}
+
+func mock(t *testing.T) (app, *workspace, *patrol) {
+	t.Helper()
+	a := newApp(canonical(t.TempDir()))
+	dir := filepath.Join(a.home, "space/demo")
+	put(t, filepath.Join(dir, taskFile), strings.Replace(single, `"recurring":true`, `"recurring":true,"permanent":true,"createdBySessionId":"original"`, 1))
+	put(t, filepath.Join(dir, ".claude/cron-up.json"), `{"model":"demo-1"}`)
+	a.h.path = filepath.Join(a.home, "hc")
+	t.Setenv("MOCK_HC", a.home)
+	put(t, a.h.path, `#!/bin/sh
+set -eu
+cd "$MOCK_HC"
+printf '%s\n' "$*" >> calls
+case $1 in
+ ls)
+   case "$4" in
+     cron-up-anchor=1) printf '{"terminals":[{"address":"t9"}]}' ;;
+     *) cat list ;;
+   esac ;;
+ get) cat "$3" ;;
+ run) printf '{"address":"t1"}' ;;
+ send) printf '%s' "$3" > line ;;
+ kill) printf '{"state":"finished"}' ;;
+ *) exit 1 ;;
+esac
+`)
+	if err := os.Chmod(a.h.path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(a.home, "list"), `{"terminals":[]}`)
+	put(t, filepath.Join(a.home, "t9"), fmt.Sprintf(`{"address":"t9","state":"live","pid":%d,"labels":{"herdr.space":"cron-tasks","herdr.tab":"cron-tasks-anchor","cron-up-anchor":"1"},"cwd":"/tmp/cron-tasks"}`, os.Getpid()))
+	now := instant("2026-12-27 12:25:00")
+	put(t, filepath.Join(a.home, "t1"), fmt.Sprintf(`{"address":"t1","state":"live","pid":%d,"cwd":%q,"created_ms":%d,"labels":{"herdr.space":"cron-tasks","cron-up":"00000001"},"status":{"state":"idle","app":"claude-code"}}`, os.Getpid(), dir, now.UnixMilli()))
+	p := &patrol{home: a.home, h: a.h, state: state{}, now: now, logf: t.Logf}
+	return a, sample(t, dir), p
+}
+
+func TestShellArguments(t *testing.T) {
+	if launchLine("", "") != "claude" {
+		t.Fatal("default route changed")
+	}
+	title := "user's task $(echo unsafe) $HOME !"
+	cmd := exec.Command("/bin/sh", "-c", "claude(){ printf '%s\\n' \"$@\"; }; "+launchLine("demo-1", title+"\nbody"))
+	out, err := cmd.Output()
+	if err != nil || string(out) != "--model\ndemo-1\n--name\n"+title+"\n" {
+		t.Fatal(string(out), err)
+	}
+}
+
+func TestStartRegisterAndHandOff(t *testing.T) {
+	a, w, p := mock(t)
+	p.workspace(w)
+	if len(p.pending) != 1 || len(p.problems) > 0 {
+		t.Fatal(p.problems)
+	}
+	if line := read(t, filepath.Join(a.home, "line")); line != "claude --model 'demo-1' --name 'task'" {
+		t.Fatal(line)
+	}
+	if !strings.Contains(read(t, filepath.Join(a.home, "calls")), "--no-parent") {
+		t.Fatal("parent lifetime inherited")
+	}
+	p.wait(0)
+	if p.pending[0].e.Fails != 0 || sample(t, w.dir).tasks[0].CreatedBySessionID != "original" {
+		t.Fatal("premature claim")
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := filepath.Join(a.home, "claude")
+	data, err := os.ReadFile(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(client, data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(client, "-test.run=^TestLocalClient$")
+	cmd.Env = append(os.Environ(), "CRON_UP_TEST_CHILD=1")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	pid := cmd.Process.Pid
+	stamp, err := fingerprint(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(a.home, ".claude/sessions", strconv.Itoa(pid)+".json"), fmt.Sprintf(`{"pid":%d,"sessionId":"new","cwd":%q,"procStart":%q,"kind":"interactive"}`, pid, w.dir, stamp))
+	p.wait(0)
+	if len(p.pending) != 0 || len(p.problems) > 0 {
+		t.Fatal("registration failed", p.problems)
+	}
+	task := sample(t, w.dir).tasks[0]
+	if task.CreatedBySessionID != "new" || task.CreatedByPid != pid || task.CreatedByProcStart != stamp {
+		t.Fatal(task)
+	}
+	p.workspace(sample(t, w.dir))
+	calls := read(t, filepath.Join(a.home, "calls"))
+	if strings.Count(calls, "run --json") != 1 || strings.Contains(calls, "kill") {
+		t.Fatal(calls)
+	}
+}
+
+func TestAdoptOrProtect(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		err   bool
+	}{{"adopt", 1, false}, {"ambiguous", 2, true}, {"broken list", 0, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, w, p := mock(t)
+			var terms []summary
+			for i := 0; i < tc.count; i++ {
+				terms = append(terms, summary{Address: "t1", Cwd: w.dir, State: "live", Status: "idle"})
+			}
+			b, _ := json.Marshal(map[string]any{"terminals": terms})
+			put(t, filepath.Join(a.home, "list"), string(b))
+			p.workspace(w)
+			if (len(p.problems) > 0) != tc.err {
+				t.Fatal(p.problems)
+			}
+			if !tc.err && (len(p.pending) != 1 || p.pending[0].e.Address != "t1") {
+				t.Fatal("not adopted")
+			}
+			if strings.Contains(read(t, filepath.Join(a.home, "calls")), "run --json") {
+				t.Fatal("duplicate launch")
+			}
+		})
+	}
+}
+
+func TestRotation(t *testing.T) {
+	for _, tc := range []struct {
+		status string
+		rotate bool
+	}{{"working", false}, {"", false}, {"new-state", false}, {"idle", true}, {"blocked", true}, {"done", true}} {
+		t.Run(tc.status, func(t *testing.T) {
+			a, w, p := mock(t)
+			path := filepath.Join(a.home, "t1")
+			put(t, path, strings.Replace(read(t, path), "idle", tc.status, 1))
+			v := w.tasks[0]
+			v.LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
+			stamp, _ := fingerprint(os.Getpid())
+			e := &entry{Pid: os.Getpid(), SessionID: "original", Address: "t1", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix()}
+			if err := p.prepare(w, v, e); err != nil {
+				t.Fatal(err)
+			}
+			calls := read(t, filepath.Join(a.home, "calls"))
+			if strings.Contains(calls, "kill --json") != tc.rotate || strings.Contains(calls, "run --json") != tc.rotate {
+				t.Fatal(calls)
+			}
+		})
+	}
+}
+
+func TestUnregisteredAndReusedPID(t *testing.T) {
+	a, w, p := mock(t)
+	p.workspace(w)
+	e := p.pending[0].e
+	p.now = p.now.Add(grace)
+	e.Start = "other"
+	p.bind(nil)
+	if strings.Contains(read(t, filepath.Join(a.home, "calls")), "kill") {
+		t.Fatal("killed another process")
+	}
+	e.Start, _ = fingerprint(os.Getpid())
+	p.pending = []pending{{w, w.tasks[0], e}}
+	p.bind(nil)
+	if e.Fails != 1 || e.Pid != 0 {
+		t.Fatal("stalled launch was not retired", e)
+	}
+}

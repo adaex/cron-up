@@ -1,0 +1,4 @@
+/cron-up
+/.runtime/
+.DS_Store
+.claude/worktrees/
