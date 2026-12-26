@@ -147,25 +147,42 @@ func (h herdr) check(e *entry, dir, id string) (terminal, error) {
 	}
 	return t, nil
 }
-func (h herdr) stop(e *entry, dir, id string, stalled bool) error {
-	t, err := h.check(e, dir, id)
+func (t terminal) shell() bool {
+	return t.Status.State == "" && t.Status.App == "" && t.Foreground.Pid == t.Pid && t.Foreground.Name == "zsh"
+}
+
+// A shell can outlive Claude. Never close a replacement conversation in the same terminal.
+func (p *patrol) stop(e *entry, dir, id string, stalled bool) error {
+	t, err := p.h.check(e, dir, id)
 	if err != nil {
 		return err
 	}
 	switch t.Status.State {
 	case "idle", "done", "blocked":
+		if stalled && t.Status.State != "blocked" {
+			return fmt.Errorf("%s 缺少登记记录，保留已有对话", e.Address)
+		}
 		if t.Status.App != "claude-code" {
 			return errors.New("前台不再是 Claude Code")
 		}
 	case "":
-		if !stalled || t.Foreground.Pid != e.Pid || t.Foreground.Name != "zsh" {
+		if !stalled || !t.shell() {
 			return errors.New("终端状态未知")
 		}
 	default:
 		return errors.New("终端忙碌或状态未知")
 	}
+	if !stalled {
+		if t.Foreground.Pid != e.ClaudePid || e.ClaudePid < 2 {
+			return errors.New("前台进程已变化，保留终端")
+		}
+		s, err := readSession(p.home, e.ClaudePid)
+		if err != nil || s.Cwd != dir || s.SessionID != e.SessionID || s.Start != e.ClaudeStart {
+			return errors.New("Claude 会话身份无法确认，保留终端")
+		}
+	}
 	var killed terminal
-	if err := h.call(&killed, "kill", "--json", e.Address); err != nil {
+	if err := p.h.call(&killed, "kill", "--json", e.Address); err != nil {
 		return err
 	}
 	if killed.State != "finished" {
@@ -271,45 +288,56 @@ func processes() (map[int]process, error) {
 	return table, nil
 }
 
-func registrations(dir string) (map[int][]session, error) {
-	files, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return map[int][]session{}, nil
-	}
+// The registry stamp belongs to Claude, not the root shell. Claude may use UTC.
+func readSession(home string, pid int) (session, error) {
+	var s session
+	data, err := regular(filepath.Join(home, ".claude/sessions", strconv.Itoa(pid)+".json"))
 	if err != nil {
-		return nil, err
+		return s, err
 	}
+	if json.Unmarshal(data, &s) != nil || s.Kind != "interactive" || s.Pid != pid || s.SessionID == "" || !filepath.IsAbs(s.Cwd) {
+		return s, fmt.Errorf("Claude 会话登记异常，PID %d", pid)
+	}
+	stamp, err := fingerprint(pid)
+	if err != nil {
+		return s, err
+	}
+	when, err := time.ParseInLocation(time.ANSIC, stamp, time.Local)
+	if s.Start != stamp && (err != nil || s.Start != when.UTC().Format(time.ANSIC)) {
+		return s, fmt.Errorf("Claude 启动时间不符，PID %d", pid)
+	}
+	s.Cwd = canonical(s.Cwd)
+	return s, nil
+}
+
+// Follow only descendants of shells awaiting registration. Unrelated Claude
+// processes need neither a registry read nor another ps call.
+func (p *patrol) registrations() (map[int][]session, error) {
 	table, err := processes()
 	if err != nil {
 		return nil, err
 	}
 	byRoot := map[int][]session{}
-	for _, f := range files {
-		if !strings.HasSuffix(f.Name(), ".json") || !f.Type().IsRegular() {
+	for _, v := range p.pending {
+		byRoot[v.e.Pid] = nil
+	}
+	for pid, proc := range table {
+		if !strings.Contains(strings.ToLower(proc.name), "claude") {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, f.Name()))
-		var s session
-		if err != nil || json.Unmarshal(data, &s) != nil || s.Kind != "interactive" || s.Pid < 2 || s.Start == "" || s.SessionID == "" || !filepath.IsAbs(s.Cwd) {
-			continue
-		}
-		if f.Name() != strconv.Itoa(s.Pid)+".json" || !strings.Contains(strings.ToLower(table[s.Pid].name), "claude") {
-			continue
-		}
-		// The registry stamp belongs to Claude, not the root shell. Claude may use UTC.
-		stamp, err := fingerprint(s.Pid)
-		if err != nil {
-			continue
-		}
-		when, err := time.ParseInLocation(time.ANSIC, stamp, time.Local)
-		if s.Start != stamp && (err != nil || s.Start != when.UTC().Format(time.ANSIC)) {
-			continue
-		}
-		s.Cwd = canonical(s.Cwd)
-		pid := s.Pid
-		for i := 0; pid > 1 && i < 64; i++ {
-			byRoot[pid] = append(byRoot[pid], s)
-			pid = table[pid].parent
+		ancestor := proc.parent
+		for i := 0; ancestor > 1 && i < 64; i++ {
+			if _, wanted := byRoot[ancestor]; wanted {
+				s, err := readSession(p.home, pid)
+				if err == nil {
+					byRoot[ancestor] = append(byRoot[ancestor], s)
+				} else if !os.IsNotExist(err) {
+					p.warn(err)
+					delete(byRoot, ancestor)
+				}
+				break
+			}
+			ancestor = table[ancestor].parent
 		}
 	}
 	return byRoot, nil

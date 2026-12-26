@@ -40,6 +40,7 @@ case $1 in
  get) cat "$3" ;;
  run) printf '{"address":"t1"}' ;;
  send) printf '%s' "$3" > line ;;
+ label) : ;;
  kill) printf '{"state":"finished"}' ;;
  *) exit 1 ;;
 esac
@@ -158,11 +159,18 @@ func TestRotation(t *testing.T) {
 		t.Run(tc.status, func(t *testing.T) {
 			a, w, p := mock(t)
 			path := filepath.Join(a.home, "t1")
-			put(t, path, strings.Replace(read(t, path), "idle", tc.status, 1))
+			pid := os.Getppid()
+			cliStamp, err := fingerprint(pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(t, filepath.Join(a.home, ".claude/sessions", strconv.Itoa(pid)+".json"), fmt.Sprintf(`{"pid":%d,"kind":"interactive","cwd":%q,"sessionId":"original","procStart":%q}`, pid, w.dir, cliStamp))
+			term := strings.Replace(read(t, path), "idle", tc.status, 1)
+			put(t, path, strings.Replace(term, `"status":`, fmt.Sprintf(`"foreground":{"pid":%d,"name":"claude"},"status":`, pid), 1))
 			v := w.tasks[0]
 			v.LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
 			stamp, _ := fingerprint(os.Getpid())
-			e := &entry{Pid: os.Getpid(), SessionID: "original", Address: "t1", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix()}
+			e := &entry{Pid: os.Getpid(), SessionID: "original", Address: "t1", ClaudePid: pid, ClaudeStart: cliStamp, Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix()}
 			if err := p.prepare(w, v, e); err != nil {
 				t.Fatal(err)
 			}
@@ -174,20 +182,149 @@ func TestRotation(t *testing.T) {
 	}
 }
 
-func TestUnregisteredAndReusedPID(t *testing.T) {
+func TestBlockedStartupAndReusedPID(t *testing.T) {
 	a, w, p := mock(t)
+	path := filepath.Join(a.home, "t1")
+	put(t, path, strings.Replace(read(t, path), "idle", "blocked", 1))
 	p.workspace(w)
 	e := p.pending[0].e
 	p.now = p.now.Add(grace)
 	e.Start = "other"
-	p.bind(nil)
+	p.bind(map[int][]session{os.Getpid(): nil})
 	if strings.Contains(read(t, filepath.Join(a.home, "calls")), "kill") {
 		t.Fatal("killed another process")
 	}
 	e.Start, _ = fingerprint(os.Getpid())
 	p.pending = []pending{{w, w.tasks[0], e}}
-	p.bind(nil)
+	p.bind(map[int][]session{os.Getpid(): nil})
 	if e.Fails != 1 || e.Pid != 0 {
 		t.Fatal("stalled launch was not retired", e)
+	}
+}
+
+func TestConcurrentUpdateWhileRegistering(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(string) string
+		claim bool
+	}{
+		{"other task inserted", func(s string) string {
+			return strings.Replace(s, "[", `[{"id":"00000002","prompt":"new","cron":"0 0 * * *","lastFiredAt":12345},`, 1)
+		}, true},
+		{"task replaced", func(s string) string { return strings.Replace(s, `"prompt":"task"`, `"prompt":"changed"`, 1) }, false},
+		{"task just fired", func(s string) string {
+			return strings.Replace(s, `"prompt":"task"`, `"prompt":"task","lastFiredAt":12345`, 1)
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, w, p := mock(t)
+			p.workspace(w)
+			path := filepath.Join(w.dir, taskFile)
+			edited := tc.edit(read(t, path))
+			put(t, path, edited)
+			root := os.Getpid()
+			p.bind(map[int][]session{root: {{Pid: os.Getppid(), Cwd: w.dir, Start: "timestamp", SessionID: "dedicated"}}})
+			after := read(t, path)
+			if !tc.claim {
+				if after != edited || len(p.problems) == 0 {
+					t.Fatalf("conflicting edit lost or not reported: %s", after)
+				}
+				return
+			}
+			tasks := sample(t, w.dir).tasks
+			if len(tasks) != 2 || tasks[0].LastFiredAt != 12345 || tasks[1].CreatedBySessionID != "dedicated" || len(p.problems) != 0 {
+				t.Fatalf("failed to merge unrelated change: %s %v", after, p.problems)
+			}
+			if strings.Count(read(t, filepath.Join(a.home, "calls")), "run --json") != 1 {
+				t.Fatal("relaunched")
+			}
+		})
+	}
+}
+
+func TestShellAfterClaudeExit(t *testing.T) {
+	a, w, p := mock(t)
+	stamp, _ := fingerprint(os.Getpid())
+	e := &entry{Pid: os.Getpid(), Address: "t0", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix(), SessionID: "previous", ClaudePid: 2147483647, ClaudeStart: "ended"}
+	put(t, filepath.Join(a.home, "t0"), fmt.Sprintf(`{"address":"t0","state":"live","pid":%d,"cwd":%q,"labels":{"herdr.space":"cron-tasks","cron-up":"00000001"},"foreground":{"name":"zsh","pid":%d}}`, os.Getpid(), w.dir, os.Getpid()))
+	if err := p.prepare(w, w.tasks[0], e); err != nil {
+		t.Fatal(err)
+	}
+	calls := read(t, filepath.Join(a.home, "calls"))
+	if strings.Contains(calls, "kill") || !strings.Contains(calls, "label t0 cron-up=") || e.Address != "t1" || len(p.pending) != 1 {
+		t.Fatal(calls, e)
+	}
+}
+
+func TestUserTookOverTerminal(t *testing.T) {
+	a, w, p := mock(t)
+	stamp, _ := fingerprint(os.Getpid())
+	e := &entry{Pid: os.Getpid(), Address: "t1", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix(), SessionID: "original", ClaudePid: os.Getppid(), ClaudeStart: "old"}
+	path := filepath.Join(a.home, "t1")
+	put(t, path, strings.Replace(read(t, path), `"status":`, `"foreground":{"name":"claude","pid":12345},"status":`, 1))
+	w.tasks[0].LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
+	_ = p.prepare(w, w.tasks[0], e)
+	calls := read(t, filepath.Join(a.home, "calls"))
+	if strings.Contains(calls, "kill") || strings.Contains(calls, "run --json") || strings.Contains(calls, "label ") {
+		t.Fatal("changed another session", calls)
+	}
+}
+
+func TestSessionIDChangedWithinSameClaudeProcess(t *testing.T) {
+	a, w, p := mock(t)
+	pid := os.Getppid()
+	stamp, err := fingerprint(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start, err := fingerprint(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &entry{Pid: os.Getpid(), Address: "t1", Start: stamp, SessionID: "task", ClaudePid: pid, ClaudeStart: start}
+	path := filepath.Join(a.home, "t1")
+	put(t, path, strings.Replace(read(t, path), `"status":`, fmt.Sprintf(`"foreground":{"name":"claude","pid":%d},"status":`, pid), 1))
+	put(t, filepath.Join(a.home, ".claude/sessions", strconv.Itoa(pid)+".json"), fmt.Sprintf(`{"pid":%d,"kind":"interactive","cwd":%q,"sessionId":"personal","procStart":%q}`, pid, w.dir, start))
+	if p.stop(e, w.dir, w.tasks[0].ID, false) == nil || strings.Contains(read(t, filepath.Join(a.home, "calls")), "kill") {
+		t.Fatal("closed another conversation")
+	}
+}
+
+func TestSendFailureStaysInRegistrationQueue(t *testing.T) {
+	a, w, p := mock(t)
+	put(t, a.h.path, strings.Replace(read(t, a.h.path), "> line ;;", "> line; exit 1 ;;", 1))
+	p.workspace(w)
+	if len(p.pending) != 1 || len(p.problems) == 0 {
+		t.Fatalf("lost a possibly successful start: %v", p.problems)
+	}
+	if strings.Count(read(t, filepath.Join(a.home, "calls")), "run --json") != 1 {
+		t.Fatal("duplicate terminal")
+	}
+}
+
+func TestForegroundChangedWhileRegistering(t *testing.T) {
+	a, w, p := mock(t)
+	p.workspace(w)
+	path := filepath.Join(a.home, "t1")
+	put(t, path, strings.Replace(read(t, path), `"status":`, `"foreground":{"pid":321,"name":"claude"},"status":`, 1))
+	p.bind(map[int][]session{os.Getpid(): {{Pid: 123, SessionID: "background", Cwd: w.dir, Start: "stamp"}}})
+	if len(p.problems) == 0 || sample(t, w.dir).tasks[0].CreatedBySessionID != "original" {
+		t.Fatal("handed a task to a background conversation")
+	}
+}
+
+func TestMissingRegistryDoesNotRetireAnIdleConversation(t *testing.T) {
+	for _, status := range []string{"idle", "done"} {
+		t.Run(status, func(t *testing.T) {
+			a, w, p := mock(t)
+			p.workspace(w)
+			path := filepath.Join(a.home, "t1")
+			put(t, path, strings.Replace(read(t, path), "idle", status, 1))
+			p.now = p.now.Add(grace)
+			p.bind(map[int][]session{os.Getpid(): nil})
+			if strings.Contains(read(t, filepath.Join(a.home, "calls")), "kill") {
+				t.Fatal("closed a conversation without identity evidence")
+			}
+		})
 	}
 }

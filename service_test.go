@@ -55,3 +55,17 @@ func TestHomebrewLink(t *testing.T) {
 		t.Fatal("upgrade would leave a pinned path")
 	}
 }
+
+func TestLaunchAgentIdentity(t *testing.T) {
+	a := newApp(t.TempDir())
+	status := "gui/501/local.cron-up = {\n\tprogram = " + a.script + "\n\trun interval = 300 seconds\n}"
+	if !a.ownsAgent(status) {
+		t.Fatal("missed exact path")
+	}
+	if a.ownsAgent(strings.Replace(status, a.script, a.script+"-alt", 1)) {
+		t.Fatal("accepted a path with the same prefix")
+	}
+	if a.ownsAgent(strings.Replace(status, "program = ", "other = ", 1)) {
+		t.Fatal("matched an argument instead of the executable")
+	}
+}

@@ -92,7 +92,7 @@ func (a app) health(out io.Writer, now time.Time) {
 				msg += "，上次退出码 " + v
 			}
 		}
-		if !strings.Contains(status, a.script) || !strings.Contains(status, intervalLine()) {
+		if !a.ownsAgent(status) || !strings.Contains(status, intervalLine()) {
 			msg += "，入口或间隔异常"
 		}
 	}

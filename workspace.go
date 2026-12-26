@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -48,6 +49,22 @@ func (t *task) patch(fields map[string]any) {
 	}
 	t.raw, _ = json.Marshal(obj)
 }
+
+// Reformatting and key order are immaterial. Compare raw values to preserve large numbers.
+func (t *task) sameContent(other *task) bool {
+	if bytes.Equal(t.raw, other.raw) {
+		return true
+	}
+	var a, b map[string]json.RawMessage
+	if json.Unmarshal(t.raw, &a) != nil || json.Unmarshal(other.raw, &b) != nil {
+		return false
+	}
+	return maps.EqualFunc(a, b, func(a, b json.RawMessage) bool {
+		var x, y bytes.Buffer
+		return json.Compact(&x, a) == nil && json.Compact(&y, b) == nil && bytes.Equal(x.Bytes(), y.Bytes())
+	})
+}
+
 func (t *task) own(s session) bool {
 	if t.CreatedBySessionID == s.SessionID && t.CreatedByPid == s.Pid && t.CreatedByProcStart == s.Start {
 		return false
@@ -270,6 +287,11 @@ func writeJSON(path string, v any) error {
 	data, err := encode(v)
 	if err != nil {
 		return err
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0600 && info.Size() == int64(len(data)) {
+		if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+			return nil
+		}
 	}
 	return atomic(path, data, 0600, nil)
 }

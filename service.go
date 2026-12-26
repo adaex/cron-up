@@ -109,6 +109,14 @@ func (a app) agent() []byte {
 }
 func intervalLine() string { return fmt.Sprintf("run interval = %d seconds", int(interval.Seconds())) }
 func domain() string       { return fmt.Sprintf("gui/%d", os.Getuid()) }
+func (a app) ownsAgent(status string) bool {
+	for line := range strings.Lines(status) {
+		if strings.TrimSpace(line) == "program = "+a.script {
+			return true
+		}
+	}
+	return false
+}
 func loaded() (string, bool) {
 	b, err := command("/bin/launchctl", "print", domain()+"/"+label)
 	return string(b), err == nil
@@ -155,6 +163,10 @@ func (a app) install(roots []string) error {
 	if err != nil {
 		return err
 	}
+	status, running := loaded()
+	if running && !a.ownsAgent(status) {
+		return errors.New("已有同名服务使用其他入口，未覆盖")
+	}
 	if err = a.ensure(); err != nil {
 		return err
 	}
@@ -167,10 +179,6 @@ func (a app) install(roots []string) error {
 		}
 	}
 	script := "#!/bin/sh\nexport PATH=" + quote(filepath.Dir(a.h.path)) + ":/usr/bin:/bin:/usr/sbin:/sbin\nexec " + quote(stablePath(exe)) + " run\n"
-	status, running := loaded()
-	if running && !strings.Contains(status, a.script) {
-		return errors.New("已有同名服务使用其他入口，未覆盖")
-	}
 	if err = atomic(a.script, []byte(script), 0700, nil); err != nil {
 		return err
 	}
@@ -200,7 +208,7 @@ func (a app) uninstall() error {
 		return errors.New("卸载需要 macOS")
 	}
 	if status, ok := loaded(); ok {
-		if !strings.Contains(status, a.script) {
+		if !a.ownsAgent(status) {
 			return errors.New("服务入口不符，未卸载")
 		}
 		if _, err := command("/bin/launchctl", "bootout", domain()+"/"+label); err != nil {

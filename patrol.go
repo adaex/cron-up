@@ -168,6 +168,12 @@ func (p *patrol) prepare(w *workspace, t *task, e *entry) error {
 	}
 	now := p.now
 	_, want := t.window(now)
+	if !want && e.Pid > 1 && e.SessionID != "" {
+		if errors.Is(syscall.Kill(e.Pid, 0), syscall.ESRCH) {
+			*e = entry{}
+		}
+		return nil
+	}
 	if e.Pid > 1 && !sameProcess(e) {
 		if e.SessionID == "" {
 			e.fail(now)
@@ -183,7 +189,7 @@ func (p *patrol) prepare(w *workspace, t *task, e *entry) error {
 			*e = entry{}
 		}
 	}
-	if !want && (e.Pid < 2 || e.SessionID != "") {
+	if !want && e.Pid < 2 {
 		return nil
 	}
 	if e.Pid > 1 {
@@ -191,10 +197,17 @@ func (p *patrol) prepare(w *workspace, t *task, e *entry) error {
 		if err != nil {
 			return err
 		}
-		if e.SessionID != "" && t.rotate(e.Started, now) {
+		if e.SessionID != "" && current.shell() && e.ClaudePid > 1 && errors.Is(syscall.Kill(e.ClaudePid, 0), syscall.ESRCH) {
+			// Leave the shell and its history to the user. Remove only our task label.
+			if err := p.h.call(nil, "label", e.Address, "cron-up="); err != nil {
+				return err
+			}
+			p.logf("%s %s Claude 已退出，保留终端 %s", w.dir, t.ID, e.Address)
+			*e = entry{}
+		} else if e.SessionID != "" && t.rotate(e.Started, now) {
 			switch current.Status.State {
 			case "idle", "done", "blocked":
-				if err := p.h.stop(e, w.dir, t.ID, false); err != nil {
+				if err := p.stop(e, w.dir, t.ID, false); err != nil {
 					return err
 				}
 				p.logf("%s %s 上一代已退出 %s", w.dir, t.ID, e.Address)
@@ -228,7 +241,8 @@ func (p *patrol) prepare(w *workspace, t *task, e *entry) error {
 			*e = *fresh
 			p.logf("%s %s 预热 %s", w.dir, t.ID, e.Address)
 			if err != nil {
-				return err
+				p.pending = append(p.pending, pending{w, t, e})
+				return fmt.Errorf("终端 %s 未确认收到启动命令，继续等待登记：%w", e.Address, err)
 			}
 		}
 	}
@@ -242,10 +256,13 @@ func (p *patrol) prepare(w *workspace, t *task, e *entry) error {
 
 func (p *patrol) bind(reg map[int][]session) {
 	remaining := p.pending[:0]
-	dirty := map[*workspace]bool{}
+	claims := map[*workspace][]pending{}
 	for _, item := range p.pending {
 		w, t, e := item.w, item.t, item.e
-		sessions := reg[e.Pid]
+		sessions, known := reg[e.Pid]
+		if !known {
+			continue
+		}
 		if len(sessions) > 1 || len(sessions) == 1 && sessions[0].Cwd != w.dir {
 			p.warn(fmt.Errorf("%s 会话归属不明确，保留原状", e.Address))
 			continue
@@ -256,7 +273,7 @@ func (p *patrol) bind(reg map[int][]session) {
 				continue
 			}
 			if e.Started > 0 && p.now.Sub(time.Unix(e.Started, 0)) >= grace {
-				if err := p.h.stop(e, w.dir, t.ID, true); err != nil {
+				if err := p.stop(e, w.dir, t.ID, true); err != nil {
 					p.warn(err)
 					continue
 				}
@@ -273,30 +290,67 @@ func (p *patrol) bind(reg map[int][]session) {
 			p.warn(err)
 			continue
 		}
-		if (current.Status.App != "" && current.Status.App != "claude-code") || (e.SessionID != "" && e.SessionID != s.SessionID) {
+		if (current.Status.App != "" && current.Status.App != "claude-code") ||
+			(current.Foreground.Pid != 0 && current.Foreground.Pid != s.Pid) ||
+			(e.SessionID != "" && e.SessionID != s.SessionID) {
 			p.warn(fmt.Errorf("%s 前台会话已变化", e.Address))
 			continue
 		}
 		e.SessionID, e.ClaudePid, e.ClaudeStart = s.SessionID, s.Pid, s.Start
 		e.Fails, e.Cooldown = 0, 0
-		if _, want := t.window(p.now); want && t.own(s) {
-			dirty[w] = true
+		if _, want := t.window(p.now); want {
+			claims[w] = append(claims[w], item)
 		}
 	}
 	p.pending = remaining
-	for w := range dirty {
-		if err := w.save(); err != nil {
-			p.warn(err)
-		} else {
-			p.logf("%s 已更新会话归属", w.dir)
+	for w, items := range claims {
+		if err := p.assign(w, items); err != nil {
+			p.warn(fmt.Errorf("%s：%w", w.dir, err))
 		}
 	}
+}
+
+// A different task can fire while we wait for Claude. Apply ownership to the
+// latest file only if that specific task is unchanged. save rechecks the file.
+func (p *patrol) assign(w *workspace, items []pending) error {
+	fresh, err := readWorkspace(w.dir)
+	if err != nil {
+		return err
+	}
+	if fresh.configErr != nil || fresh.model != w.model {
+		return errors.New("等待登记期间工作区配置已变化，跳过归属更新")
+	}
+	current := map[string]*task{}
+	for _, t := range fresh.tasks {
+		if t.invalid == "" {
+			current[t.ID] = t
+		}
+	}
+	changed := false
+	for _, item := range items {
+		t := current[item.t.ID]
+		if t == nil || !t.sameContent(item.t) {
+			p.warn(fmt.Errorf("%s 任务 %q 已变化，跳过归属更新", w.dir, item.t.ID))
+			continue
+		}
+		if t.own(session{SessionID: item.e.SessionID, Pid: item.e.ClaudePid, Start: item.e.ClaudeStart}) {
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if err := fresh.save(); err != nil {
+		return err
+	}
+	p.logf("%s 已更新会话归属", w.dir)
+	return nil
 }
 
 func (p *patrol) wait(budget time.Duration) {
 	deadline := time.Now().Add(budget)
 	for len(p.pending) > 0 {
-		reg, err := registrations(filepath.Join(p.home, ".claude/sessions"))
+		reg, err := p.registrations()
 		if err != nil {
 			p.warn(err)
 			return

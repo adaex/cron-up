@@ -186,3 +186,21 @@ func TestQuietRun(t *testing.T) {
 		t.Fatal("failed to detach deleted tasks", err)
 	}
 }
+
+func TestQuietPatrolPreservesUnchangedState(t *testing.T) {
+	a := newApp(t.TempDir())
+	if err := a.run(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(a.stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.run(); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(a.stateFile)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("replaced identical state", err)
+	}
+}
