@@ -89,7 +89,7 @@ func readModel(dir string) (string, error) {
 		case "executor":
 			var name string
 			if json.Unmarshal(v, &name) != nil || name != "claude" {
-				return "", errors.New("只支持 Claude，请确认旧执行器配置")
+				return "", errors.New("工作区仅支持 Claude Code，请检查 .claude/cron-up.json 中的 executor 字段")
 			}
 		default:
 			return "", fmt.Errorf("工作区不支持字段 %q", k)

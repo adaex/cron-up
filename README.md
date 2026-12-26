@@ -1,73 +1,101 @@
 # cron-up
 
-在 macOS 上为 Claude Code 的持久定时任务提前打开独立交互会话。Claude Code 负责按时投递，任务结果留在 Herdr 终端里，随时可以接着看或继续对话
+cron-up 在 macOS 上为每条 Claude Code 定时任务提前打开一个独立会话。到了设定时间，Claude Code 在对应会话里执行任务。你可以在 Herdr 里查看结果，接着提问
 
-## 安装
+比如，你让 Claude Code 每个工作日早上九点整理项目进展。创建任务后就可以关掉这次对话。第二天打开 Herdr 的 `cron-tasks` 空间，找到这条任务，就能看到报告，继续追问某次提交的细节
 
-支持 Apple Silicon Mac。先安装 Claude Code、[Herdr Core](https://herdr.dev/core) 和 Homebrew，确认在 Herdr 的交互式 zsh 中能用 `claude` 进入目标工作区，并提前完成目录信任和必要授权。已核对 Claude Code 2.1.358 和 Herdr Core 0.1.23
+## 快速开始
+
+需要一台装有 Homebrew、[Herdr Core](https://herdr.dev/core) 和 Claude Code 的 Apple Silicon Mac。在 Herdr 的交互式 zsh 中进入目标工作区，运行 `claude`，完成登录、目录信任和任务所需的授权
+
+### 1. 创建任务
+
+在 Claude Code 中描述要做的事、执行时间和重复规则，例如
+
+> 请用 CronCreate 创建一条持久定时任务，设置 `durable: true`。每周一到周五上午九点，阅读这个仓库过去 24 小时的提交，按功能整理成一份简报，附上提交编号。把简报留在会话里
+
+Claude Code 将任务写入工作区的 `.claude/scheduled_tasks.json`。cron-up 直接读取这份文件
+
+### 2. 安装并确认扫描范围
 
 ```sh
 brew install adaex/tap/cron-up
 cron-up list
+```
+
+默认扫描 `~/space` 及其下三层目录。`cron-up list` 只读展示发现的任务。确认列表和扫描范围后启用巡检
+
+```sh
 cron-up install
 cron-up
 ```
 
-首次安装默认扫描 `~/space` 及其下三层目录。也可以通过 `cron-up install --roots "$HOME/code,$HOME/work"` 指定完整的扫描列表。再次安装时省略该选项会沿用已有配置
+如需自定义扫描范围，启用巡检时通过 `--roots` 提供完整列表，例如 `cron-up install --roots "$HOME/code,$HOME/work"`。以后可以用同一命令调整范围，省略 `--roots` 时沿用已保存的设置
 
-**只扫描你信任的工作区**。后台会话以当前用户身份运行，沿用 Claude Code 的权限、项目指令、工具和网络设置。扫描目录限定任务发现范围，会话仍能访问目录之外的资源。安装会立即尝试巡检，并按下文规则修改任务文件
+> [!IMPORTANT]
+> **只选择你信任的工作区**。启用后会立即尝试巡检，并自动更新任务文件。会话以你的身份运行，沿用 Claude Code 的权限、项目指令和工具配置，可以联网，也可以访问扫描目录以外的文件
 
-## 创建和查看任务
+### 3. 查看结果
 
-在目标目录打开 Claude Code，请它使用 CronCreate 创建 `durable: true` 的定时任务。任务保存在该目录下的 `.claude/scheduled_tasks.json`。无需把提示词再交给 cron-up
+打开 Herdr 的 `cron-tasks` 空间。任务进入预热窗口后，空间里会出现以提示词首个非空行命名的终端。也可以用 `cron-up list` 找到对应的 Herdr 地址，在终端里查看输出或继续对话
 
-| 命令 | 用途 |
+| 想做什么 | 命令 |
 | --- | --- |
-| `cron-up` | 看版本、服务状态、最近一次巡检和接下来的五条安排 |
-| `cron-up list` | 查看全部任务的设定时间、表达式、工作区模型、标题和终端地址 |
-| `cron-up logs`、`cron-up logs -f` | 查看或跟随巡检日志 |
-| `cron-up run` | 立即执行一轮巡检，实际投递时间由 Claude Code 决定 |
-| `hc read <地址>`、`hc attach <地址>` | 查看输出或接入终端，按 `Ctrl+\` 脱离 |
-| `cron-up version` | 查看版本 |
+| 查看巡检状态和接下来的安排 | `cron-up` |
+| 查看全部任务、工作区模型和终端地址 | `cron-up list` |
+| 读取任务输出 | `hc read <地址>` |
+| 进入任务会话 | `hc attach <地址>`，按 `Ctrl+\` 脱离 |
+| 查看巡检日志 | `cron-up logs`，加 `-f` 持续跟踪 |
+| 立即检查哪些任务需要准备会话 | `cron-up run` |
+| 查看版本 | `cron-up version` |
 
-每条任务有独立的 Herdr 终端，标题取提示词的首个非空行。终端按 `herdr.space=cron-tasks` 归组。Herdr 默认用首个终端的目录命名空间，因此首次启动任务前会按需保留一个位于 `/tmp/cron-tasks` 的空 zsh。如果首个标签页被移走，名称可能随之变化。要让名称不受排序影响，可以在 Herdr App 中把空间显式命名为 `cron-tasks`
+## 选择工作区模型
 
-### 工作区模型
-
-默认直接使用交互式 zsh 中的 `claude`，会加载日常的 shell 函数和模型路由。要为某个工作区指定模型，在 `.claude/cron-up.json` 中写入一个模型名
+默认使用你在交互式 zsh 中运行 `claude` 时的模型。要为整个工作区指定模型，在该目录的 `.claude/cron-up.json` 中写入
 
 ```json
-{ "model": "claude-sonnet-4-6" }
+{
+  "model": "claude-sonnet-4-6"
+}
 ```
 
-新会话会加上 `--model` 参数。整个工作区统一生效，已有会话保持原来的模型。删除配置文件即可恢复默认值。配置错误时暂停该工作区的新启动，并在列表和日志中提示
+cron-up 启动会话时会把模型名传给 `claude --model`。配置只影响新会话。删除这个文件即可使用日常默认模型。配置有误时，该工作区暂停启动新会话，具体原因见 `cron-up list` 和巡检日志
 
-## 巡检行为
+## 任务何时运行
 
-用户级 LaunchAgent `local.cron-up` 每五分钟启动一次短命令，巡检结束即退出。机器睡眠期间无法准时唤醒会话，Claude Code 和 zsh 终端在两次巡检间仍会占用资源
+macOS 通过用户级 LaunchAgent `local.cron-up` 每五分钟运行一次巡检。cron-up 完成本轮检查后退出，Herdr 中的会话可以继续运行
 
-- 周期任务提前六分钟准备会话，一次性任务额外提前九十秒。列表显示 cron 设定时间，实际到达可能有偏移
-- 每轮会给有效且 ID 唯一的显式周期任务补上 `permanent: true`，并尽量从 `00000001` 起分配空闲的小 ID，以减少 Claude Code 按 ID 引入的延迟。任务文件、已记录的终端和同目录活跃终端占用的编号会保留
-- 即使创建任务的会话仍在线，也会为每条任务独立预热。确认工作目录、进程关系和会话登记后才更新任务的 `createdBySessionId`、`createdByPid` 和 `createdByProcStart`。原创建者会话不会被关闭
-- 周期任务运行后保留会话，到下一次预热时才会尝试换代。如果会话还在工作、状态未知或身份不符，会保留原会话。高频任务在相邻预热窗口重叠时复用会话。一次性任务完成或任务被删除时，保留终端供查看
-- 任务文件通过同目录临时文件替换，写入前复查原文。Claude Code 与 cron-up 没有共用写锁，仍存在并发修改和重复投递的可能。涉及发送消息、写入外部系统等操作时，请在任务本身做去重
+| 任务 | 准备会话的时间 | 执行后的会话 |
+| --- | --- | --- |
+| 周期任务 | 设定时间前六分钟内 | 保留到下次准备会话时。相邻时间窗口重叠时复用同一会话 |
+| 一次性任务 | 设定时间前七分半钟内 | 保留终端，方便查看结果 |
 
-## 升级和卸载
+正在工作的会话、状态未知或身份无法确认的终端都会保留。删除任务也会保留对应终端。Herdr 默认根据首个标签页的目录显示空间名称，cron-up 会按需保留一个位于 `/tmp/cron-tasks` 的空 zsh。若希望名称始终固定，可在 Herdr App 中把空间命名为 `cron-tasks`
+
+列表显示任务设定的时间。实际执行时间由 Claude Code 决定，可能提前或延后。Mac 睡眠时无法按时准备会话
+
+## 自动维护任务文件
+
+- **保留周期任务**。对明确设为周期、有效且 ID 唯一的任务，巡检会补上 `permanent: true`，并尽量从 `00000001` 开始分配空闲的小 ID，减少 Claude Code 根据 ID 引入的延迟
+- **指定执行会话**。新会话登记后，cron-up 核对工作目录和进程身份，更新任务的 `createdBySessionId`、`createdByPid` 和 `createdByProcStart`。创建任务的对话可以继续使用
+
+cron-up 写入前会复查文件内容，再用同目录的临时文件替换。Claude Code 与 cron-up 可能同时写入，任务也可能重复投递。对于发消息、写入外部系统等操作，建议让任务先检查本次操作是否已经完成
+
+## 升级与卸载
+
+通过 Homebrew 升级。若移动了 `hc` 的安装位置，请再次执行 `cron-up install`
 
 ```sh
 brew upgrade adaex/tap/cron-up
-cron-up
 ```
 
-后续升级沿用 Homebrew 的稳定链接。更改 `hc` 安装位置或扫描目录后重新执行 `cron-up install`
-
-从[旧版 npm 仓库](https://github.com/adaex/cron-up-deprecated)切换时，先安装 Homebrew 版本，用 `"$(brew --prefix)/bin/cron-up" install` 接管原有服务。确认总览、任务和会话正常后，再用 `npm uninstall -g cron-up` 移除旧命令。不要先运行旧版的卸载命令。旧配置中的 `executor: "claude"` 会被兼容读取，其他执行器须先手动确认迁移到 Claude Code
+停止巡检并卸载命令
 
 ```sh
 cron-up uninstall
 brew uninstall cron-up
 ```
 
-卸载会移除巡检服务和启动脚本，保留已有 Herdr 终端、`~/.local/share/cron-up` 下的配置和状态、`~/Library/Logs/cron-up` 下的日志，以及任务文件上已经完成的修改。仍在线的 Claude Code 会话可以继续自行投递任务
+卸载会移除 LaunchAgent 和启动脚本，保留 Herdr 终端、任务文件及其中的修改、`~/.local/share/cron-up` 下的配置和状态，以及 `~/Library/Logs/cron-up` 下的日志。在线的 Claude Code 会话仍可执行定时任务
 
-开发、兼容性和发布说明见[贡献指南](CONTRIBUTING.md)
+开发与发布请参阅[贡献指南](CONTRIBUTING.md)

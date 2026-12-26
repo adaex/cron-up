@@ -164,7 +164,7 @@ func sameProcess(e *entry) bool {
 
 func (p *patrol) prepare(w *workspace, t *task, e *entry) error {
 	if e.Executor != "" && e.Executor != "claude" {
-		return errors.New("检测到旧执行器状态，保留原终端")
+		return errors.New("任务状态中的执行器与 Claude Code 不匹配，已保留终端，请检查 state.json")
 	}
 	now := p.now
 	_, want := t.window(now)

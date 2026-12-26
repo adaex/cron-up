@@ -142,9 +142,9 @@ func (a app) install(roots []string) error {
 	if _, err := exec.LookPath(a.h.path); err != nil {
 		return errors.New("未找到 Herdr Core 的 hc 命令")
 	}
-	// The npm version uses an exclusive-create file, not flock.
+	// An exclusive run.lock indicates a patrol that does not participate in flock.
 	if _, err := os.Lstat(filepath.Join(a.data, "run.lock")); err == nil {
-		return errors.New("旧版巡检锁仍存在，请在巡检结束后重试")
+		return errors.New("检测到 run.lock，请确认巡检已结束后重试安装")
 	} else if !os.IsNotExist(err) {
 		return err
 	}
