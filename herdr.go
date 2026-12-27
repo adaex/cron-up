@@ -160,12 +160,14 @@ func (p *patrol) detached(e *entry) bool {
 	if errors.Is(syscall.Kill(e.ClaudePid, 0), syscall.ESRCH) {
 		return true
 	}
-	if e.ClaudeStart != "" {
-		if stamp, err := fingerprint(e.ClaudePid); err == nil && !sameStart(stamp, e.ClaudeStart) {
-			return true
-		}
+	stamp, err := fingerprint(e.ClaudePid)
+	if err != nil {
+		return false
 	}
-	s, err := readSession(p.home, e.ClaudePid)
+	if e.ClaudeStart != "" && !sameStart(stamp, e.ClaudeStart) {
+		return true
+	}
+	s, err := readSessionAt(p.home, e.ClaudePid, stamp)
 	return err == nil && s.SessionID != e.SessionID
 }
 
@@ -315,7 +317,7 @@ func sameStart(stamp, recorded string) bool {
 }
 
 // The registry stamp belongs to Claude, not the root shell. Claude may use UTC.
-func readSession(home string, pid int) (session, error) {
+func readSessionAt(home string, pid int, stamp string) (session, error) {
 	var s session
 	data, err := regular(filepath.Join(home, ".claude/sessions", strconv.Itoa(pid)+".json"))
 	if err != nil {
@@ -324,15 +326,20 @@ func readSession(home string, pid int) (session, error) {
 	if json.Unmarshal(data, &s) != nil || s.Kind != "interactive" || s.Pid != pid || s.SessionID == "" || !filepath.IsAbs(s.Cwd) {
 		return s, fmt.Errorf("Claude 会话登记异常，PID %d", pid)
 	}
-	stamp, err := fingerprint(pid)
-	if err != nil {
-		return s, err
+	if stamp == "" {
+		stamp, err = fingerprint(pid)
+		if err != nil {
+			return s, err
+		}
 	}
 	if !sameStart(stamp, s.Start) {
 		return s, fmt.Errorf("Claude 启动时间不符，PID %d", pid)
 	}
 	s.Cwd = canonical(s.Cwd)
 	return s, nil
+}
+func readSession(home string, pid int) (session, error) {
+	return readSessionAt(home, pid, "")
 }
 
 // Follow only descendants of shells awaiting registration. Unrelated Claude

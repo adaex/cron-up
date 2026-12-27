@@ -262,7 +262,7 @@ func (p *patrol) bind(reg map[int][]session, errs map[int]error, final bool) {
 		w, t, e := item.w, item.t, item.e
 		if err := errs[e.Pid]; err != nil {
 			if final {
-				p.warn(err)
+				p.warn(fmt.Errorf("%s：%w", e.Address, err))
 			} else {
 				remaining = append(remaining, item)
 			}
@@ -320,11 +320,7 @@ func (p *patrol) bind(reg map[int][]session, errs map[int]error, final bool) {
 	}
 	p.pending = remaining
 	for w, items := range claims {
-		if retry, err := p.assign(w, items); err != nil {
-			if errors.Is(err, errConflict) && !final {
-				p.pending = append(p.pending, retry...)
-				continue
-			}
+		if err := p.assign(w, items); err != nil {
 			p.warn(fmt.Errorf("%s：%w", w.dir, err))
 		}
 	}
@@ -332,43 +328,50 @@ func (p *patrol) bind(reg map[int][]session, errs map[int]error, final bool) {
 
 // A different task can fire while we wait for Claude. Apply ownership to the
 // latest file only if that specific task is unchanged. save rechecks the file.
-func (p *patrol) assign(w *workspace, items []pending) ([]pending, error) {
-	fresh, err := readWorkspace(w.dir)
-	if err != nil {
-		return nil, err
-	}
-	if fresh.configErr != nil || fresh.model != w.model {
-		return nil, errors.New("等待登记期间工作区配置已变化，跳过归属更新")
-	}
-	current := map[string]*task{}
-	for _, t := range fresh.tasks {
-		if t.invalid == "" {
-			current[t.ID] = t
-		}
-	}
-	var retry []pending
-	for _, item := range items {
-		t := current[item.t.ID]
-		if t == nil || !t.sameContent(item.t) {
-			p.warn(fmt.Errorf("%s 任务 %q 已变化，跳过归属更新", w.dir, item.t.ID))
-			continue
-		}
-		if t.own(session{SessionID: item.e.SessionID, Pid: item.e.ClaudePid, Start: item.e.ClaudeStart}) {
-			retry = append(retry, item)
-		}
-	}
-	if len(retry) == 0 {
-		return nil, nil
-	}
+func (p *patrol) assign(w *workspace, items []pending) error {
 	save := (*workspace).save
 	if p.save != nil {
 		save = p.save
 	}
-	if err := save(fresh); err != nil {
-		return retry, err
+	for attempt := 0; len(items) > 0; attempt++ {
+		fresh, err := readWorkspace(w.dir)
+		if err != nil {
+			return err
+		}
+		if fresh.configErr != nil || fresh.model != w.model {
+			return errors.New("等待登记期间工作区配置已变化，跳过归属更新")
+		}
+		current := map[string]*task{}
+		for _, t := range fresh.tasks {
+			if t.invalid == "" {
+				current[t.ID] = t
+			}
+		}
+		var changed []pending
+		for _, item := range items {
+			t := current[item.t.ID]
+			if t == nil || !t.sameContent(item.t) {
+				p.warn(fmt.Errorf("%s 任务 %q 已变化，跳过归属更新", w.dir, item.t.ID))
+				continue
+			}
+			if t.own(session{SessionID: item.e.SessionID, Pid: item.e.ClaudePid, Start: item.e.ClaudeStart}) {
+				changed = append(changed, item)
+			}
+		}
+		if len(changed) == 0 {
+			return nil
+		}
+		err = save(fresh)
+		if err == nil {
+			p.logf("%s 已更新会话归属", w.dir)
+			return nil
+		}
+		if !errors.Is(err, errConflict) || attempt >= 2 {
+			return err
+		}
+		items = changed
 	}
-	p.logf("%s 已更新会话归属", w.dir)
-	return nil, nil
+	return nil
 }
 
 func (p *patrol) wait(budget time.Duration) {

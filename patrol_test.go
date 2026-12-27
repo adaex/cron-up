@@ -373,7 +373,7 @@ func TestTransientRegistryErrorRetriesThenSucceeds(t *testing.T) {
 	_, w2, p2 := mock(t)
 	p2.workspace(w2)
 	p2.bind(map[int][]session{}, map[int]error{root: errors.New("corrupt")}, true)
-	if len(p2.pending) != 0 || len(p2.problems) != 1 {
+	if len(p2.pending) != 0 || len(p2.problems) != 1 || !strings.Contains(p2.problems[0].Error(), "t1") {
 		t.Fatalf("did not report persistent registry error on final pass: pending=%d problems=%v", len(p2.pending), p2.problems)
 	}
 }
@@ -402,11 +402,8 @@ func TestAssignConflictRetriesOnlyChangedItems(t *testing.T) {
 		return fresh.save()
 	}
 	reg := map[int][]session{os.Getpid(): {{Pid: os.Getppid(), SessionID: "ready", Cwd: dir, Start: "stamp"}}}
-	p.bind(reg, nil, false)
-	if len(p.pending) != 1 || p.pending[0].t.ID != "00000002" || len(p.problems) != 1 {
-		t.Fatalf("unexpected state after conflict retry: pending=%d problems=%v", len(p.pending), p.problems)
-	}
-	p.bind(reg, nil, false)
+	// Even on the final pass, transient save conflicts retry inside assign without duplicate warnings.
+	p.bind(reg, nil, true)
 	if len(p.pending) != 0 || len(p.problems) != 1 {
 		t.Fatalf("retry did not settle cleanly without duplicate warnings: pending=%d problems=%v", len(p.pending), p.problems)
 	}
@@ -415,17 +412,19 @@ func TestAssignConflictRetriesOnlyChangedItems(t *testing.T) {
 		t.Fatalf("unexpected tasks after conflict retry: %+v", tasks)
 	}
 
-	// On the final pass, errConflict is reported instead of re-queued.
+	// Persistent save conflicts eventually report errConflict.
 	_, w2, p2 := mock(t)
 	p2.workspace(w2)
 	path2 := filepath.Join(w2.dir, taskFile)
+	attempts := 0
 	p2.save = func(fresh *workspace) error {
-		put(t, path2, strings.Replace(read(t, path2), "[", `[{"id":"00000003","prompt":"concurrent","cron":"0 0 * * *"},`, 1))
+		attempts++
+		put(t, path2, strings.Replace(read(t, path2), "[", fmt.Sprintf(`[{"id":"0000000%d","prompt":"concurrent","cron":"0 0 * * *"},`, attempts+2), 1))
 		return fresh.save()
 	}
 	p2.bind(map[int][]session{os.Getpid(): {{Pid: os.Getppid(), SessionID: "ready", Cwd: w2.dir, Start: "stamp"}}}, nil, true)
-	if len(p2.pending) != 0 || len(p2.problems) != 1 || !errors.Is(p2.problems[0], errConflict) {
-		t.Fatalf("final pass did not report errConflict: pending=%d problems=%v", len(p2.pending), p2.problems)
+	if len(p2.pending) != 0 || attempts != 3 || len(p2.problems) != 1 || !errors.Is(p2.problems[0], errConflict) {
+		t.Fatalf("persistent conflict did not report errConflict: attempts=%d pending=%d problems=%v", attempts, len(p2.pending), p2.problems)
 	}
 }
 

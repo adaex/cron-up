@@ -96,6 +96,7 @@ func xmlText(s string) string {
 	xml.EscapeText(&out, []byte(s))
 	return out.String()
 }
+func (a app) errLog() string { return filepath.Join(filepath.Dir(a.log), "launchd.err.log") }
 func (a app) agent() []byte {
 	return []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -106,7 +107,7 @@ func (a app) agent() []byte {
 <key>StartInterval</key><integer>%d</integer>
 <key>StandardErrorPath</key><string>%s</string>
 </dict></plist>
-`, label, xmlText(a.script), int(interval.Seconds()), xmlText(filepath.Join(filepath.Dir(a.log), "launchd.err.log"))))
+`, label, xmlText(a.script), int(interval.Seconds()), xmlText(a.errLog())))
 }
 func intervalLine() string { return fmt.Sprintf("run interval = %d seconds", int(interval.Seconds())) }
 func domain() string       { return fmt.Sprintf("gui/%d", os.Getuid()) }
@@ -125,11 +126,13 @@ func (a app) sameAgent(status string, want []byte) bool {
 	if !hasLine(status, intervalLine()) {
 		return false
 	}
-	if !bytes.Contains(want, []byte("StandardOutPath")) {
-		for line := range strings.Lines(status) {
-			if strings.HasPrefix(strings.TrimSpace(line), "stdout path = ") {
-				return false
-			}
+	for line := range strings.Lines(status) {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "stdout path = ") {
+			return false
+		}
+		if v, ok := strings.CutPrefix(trimmed, "stderr path = "); ok && v != a.errLog() {
+			return false
 		}
 	}
 	cur, err := regular(a.plist)
@@ -203,7 +206,7 @@ func (a app) install(roots []string) error {
 	want := a.agent()
 	if running && a.sameAgent(status, want) {
 		// The previous installation already has this exact agent definition.
-		if !strings.Contains(status, "state = running") {
+		if !hasLine(status, "state = running") {
 			_, err = command("/bin/launchctl", "kickstart", domain()+"/"+label)
 		}
 		return err
@@ -212,18 +215,14 @@ func (a app) install(roots []string) error {
 		if _, err = command("/bin/launchctl", "bootout", domain()+"/"+label); err != nil {
 			return err
 		}
-		unloaded := false
-		for range 20 {
+		for i := 0; ; i++ {
 			if _, ok := loaded(); !ok {
-				unloaded = true
 				break
 			}
-			time.Sleep(100 * time.Millisecond)
-		}
-		if !unloaded {
-			if _, ok := loaded(); ok {
+			if i == 20 {
 				return errors.New("旧服务尚未完全退出，请稍后重试 cron-up install")
 			}
+			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	if err = atomic(a.plist, want, 0600, nil); err != nil {

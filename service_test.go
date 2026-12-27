@@ -92,4 +92,10 @@ func TestLaunchAgentIdentity(t *testing.T) {
 	if a.sameAgent(strings.Replace(status, "}", "\tstdout path = /tmp/out\n}", 1), want) {
 		t.Fatal("ignored stale stdout path in loaded agent")
 	}
+	if !a.sameAgent(strings.Replace(status, "}", "\tstderr path = "+a.errLog()+"\n}", 1), want) {
+		t.Fatal("rejected matching stderr path in loaded agent")
+	}
+	if a.sameAgent(strings.Replace(status, "}", "\tstderr path = /tmp/err\n}", 1), want) {
+		t.Fatal("ignored stale stderr path in loaded agent")
+	}
 }
