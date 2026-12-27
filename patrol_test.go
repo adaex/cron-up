@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -190,13 +191,13 @@ func TestBlockedStartupAndReusedPID(t *testing.T) {
 	e := p.pending[0].e
 	p.now = p.now.Add(grace)
 	e.Start = "other"
-	p.bind(map[int][]session{os.Getpid(): nil})
+	p.bind(map[int][]session{os.Getpid(): nil}, nil, true)
 	if strings.Contains(read(t, filepath.Join(a.home, "calls")), "kill") {
 		t.Fatal("killed another process")
 	}
 	e.Start, _ = fingerprint(os.Getpid())
 	p.pending = []pending{{w, w.tasks[0], e}}
-	p.bind(map[int][]session{os.Getpid(): nil})
+	p.bind(map[int][]session{os.Getpid(): nil}, nil, true)
 	if e.Fails != 1 || e.Pid != 0 {
 		t.Fatal("stalled launch was not retired", e)
 	}
@@ -223,7 +224,7 @@ func TestConcurrentUpdateWhileRegistering(t *testing.T) {
 			edited := tc.edit(read(t, path))
 			put(t, path, edited)
 			root := os.Getpid()
-			p.bind(map[int][]session{root: {{Pid: os.Getppid(), Cwd: w.dir, Start: "timestamp", SessionID: "dedicated"}}})
+			p.bind(map[int][]session{root: {{Pid: os.Getppid(), Cwd: w.dir, Start: "timestamp", SessionID: "dedicated"}}}, nil, true)
 			after := read(t, path)
 			if !tc.claim {
 				if after != edited || len(p.problems) == 0 {
@@ -257,17 +258,55 @@ func TestShellAfterClaudeExit(t *testing.T) {
 }
 
 func TestUserTookOverTerminal(t *testing.T) {
-	a, w, p := mock(t)
-	stamp, _ := fingerprint(os.Getpid())
-	e := &entry{Pid: os.Getpid(), Address: "t1", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix(), SessionID: "original", ClaudePid: os.Getppid(), ClaudeStart: "old"}
-	path := filepath.Join(a.home, "t1")
-	put(t, path, strings.Replace(read(t, path), `"status":`, `"foreground":{"name":"claude","pid":12345},"status":`, 1))
-	w.tasks[0].LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
-	_ = p.prepare(w, w.tasks[0], e)
-	calls := read(t, filepath.Join(a.home, "calls"))
-	if strings.Contains(calls, "kill") || strings.Contains(calls, "run --json") || strings.Contains(calls, "label ") {
-		t.Fatal("changed another session", calls)
-	}
+	t.Run("replacement conversation detaches and opens fresh terminal", func(t *testing.T) {
+		a, w, p := mock(t)
+		stamp, _ := fingerprint(os.Getpid())
+		e := &entry{Pid: os.Getpid(), Address: "t0", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix(), SessionID: "original", ClaudePid: os.Getppid(), ClaudeStart: "old"}
+		put(t, filepath.Join(a.home, "t0"), fmt.Sprintf(`{"address":"t0","state":"live","pid":%d,"cwd":%q,"labels":{"herdr.space":"cron-tasks","cron-up":"00000001"},"foreground":{"name":"claude","pid":12345},"status":{"state":"idle","app":"claude-code"}}`, os.Getpid(), w.dir))
+		w.tasks[0].LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
+		if err := p.prepare(w, w.tasks[0], e); err != nil {
+			t.Fatal(err)
+		}
+		calls := read(t, filepath.Join(a.home, "calls"))
+		if strings.Contains(calls, "kill") || !strings.Contains(calls, "label t0 cron-up=") || e.Address != "t1" || len(p.pending) != 1 {
+			t.Fatal("failed to preserve replacement session and warm new terminal", calls, e)
+		}
+	})
+	t.Run("switched session in same process detaches and opens fresh terminal", func(t *testing.T) {
+		a, w, p := mock(t)
+		pid := os.Getppid()
+		stamp, _ := fingerprint(os.Getpid())
+		cliStamp, _ := fingerprint(pid)
+		e := &entry{Pid: os.Getpid(), Address: "t0", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix(), SessionID: "task", ClaudePid: pid, ClaudeStart: cliStamp}
+		put(t, filepath.Join(a.home, "t0"), fmt.Sprintf(`{"address":"t0","state":"live","pid":%d,"cwd":%q,"labels":{"herdr.space":"cron-tasks","cron-up":"00000001"},"foreground":{"name":"claude","pid":%d},"status":{"state":"idle","app":"claude-code"}}`, os.Getpid(), w.dir, pid))
+		put(t, filepath.Join(a.home, ".claude/sessions", strconv.Itoa(pid)+".json"), fmt.Sprintf(`{"pid":%d,"kind":"interactive","cwd":%q,"sessionId":"personal","procStart":%q}`, pid, w.dir, cliStamp))
+		w.tasks[0].LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
+		if err := p.prepare(w, w.tasks[0], e); err != nil {
+			t.Fatal(err)
+		}
+		calls := read(t, filepath.Join(a.home, "calls"))
+		if strings.Contains(calls, "kill") || !strings.Contains(calls, "label t0 cron-up=") || e.Address != "t1" || len(p.pending) != 1 {
+			t.Fatal("failed to detach switched conversation", calls, e)
+		}
+	})
+	t.Run("original session with changed foreground stays untouched", func(t *testing.T) {
+		a, w, p := mock(t)
+		pid := os.Getppid()
+		stamp, _ := fingerprint(os.Getpid())
+		cliStamp, _ := fingerprint(pid)
+		e := &entry{Pid: os.Getpid(), Address: "t1", Start: stamp, Started: p.now.Add(-24 * time.Hour).Unix(), SessionID: "original", ClaudePid: pid, ClaudeStart: cliStamp}
+		path := filepath.Join(a.home, "t1")
+		put(t, path, strings.Replace(read(t, path), `"status":`, `"foreground":{"name":"vim","pid":12345},"status":`, 1))
+		put(t, filepath.Join(a.home, ".claude/sessions", strconv.Itoa(pid)+".json"), fmt.Sprintf(`{"pid":%d,"kind":"interactive","cwd":%q,"sessionId":"original","procStart":%q}`, pid, w.dir, cliStamp))
+		w.tasks[0].LastFiredAt = p.now.Add(-24*time.Hour + 5*time.Minute).UnixMilli()
+		if err := p.prepare(w, w.tasks[0], e); err == nil {
+			t.Fatal("expected foreground mismatch protection")
+		}
+		calls := read(t, filepath.Join(a.home, "calls"))
+		if strings.Contains(calls, "kill") || strings.Contains(calls, "run --json") || strings.Contains(calls, "label ") {
+			t.Fatal("changed original session", calls)
+		}
+	})
 }
 
 func TestSessionIDChangedWithinSameClaudeProcess(t *testing.T) {
@@ -307,9 +346,86 @@ func TestForegroundChangedWhileRegistering(t *testing.T) {
 	p.workspace(w)
 	path := filepath.Join(a.home, "t1")
 	put(t, path, strings.Replace(read(t, path), `"status":`, `"foreground":{"pid":321,"name":"claude"},"status":`, 1))
-	p.bind(map[int][]session{os.Getpid(): {{Pid: 123, SessionID: "background", Cwd: w.dir, Start: "stamp"}}})
+	reg := map[int][]session{os.Getpid(): {{Pid: 123, SessionID: "background", Cwd: w.dir, Start: "stamp"}}}
+	p.bind(reg, nil, false)
+	if len(p.pending) != 1 || len(p.problems) != 0 {
+		t.Fatalf("dropped transient foreground mismatch before final pass: pending=%d problems=%v", len(p.pending), p.problems)
+	}
+	p.bind(reg, nil, true)
 	if len(p.problems) == 0 || sample(t, w.dir).tasks[0].CreatedBySessionID != "original" {
 		t.Fatal("handed a task to a background conversation")
+	}
+}
+
+func TestTransientRegistryErrorRetriesThenSucceeds(t *testing.T) {
+	_, w, p := mock(t)
+	p.workspace(w)
+	root := os.Getpid()
+	p.bind(map[int][]session{}, map[int]error{root: errors.New("partial write")}, false)
+	if len(p.pending) != 1 || len(p.problems) != 0 {
+		t.Fatalf("did not retry transient registry error: pending=%d problems=%v", len(p.pending), p.problems)
+	}
+	p.bind(map[int][]session{root: {{Pid: os.Getppid(), SessionID: "ready", Cwd: w.dir, Start: "stamp"}}}, nil, false)
+	if len(p.pending) != 0 || len(p.problems) != 0 || sample(t, w.dir).tasks[0].CreatedBySessionID != "ready" {
+		t.Fatalf("retry did not claim task: pending=%d problems=%v", len(p.pending), p.problems)
+	}
+
+	_, w2, p2 := mock(t)
+	p2.workspace(w2)
+	p2.bind(map[int][]session{}, map[int]error{root: errors.New("corrupt")}, true)
+	if len(p2.pending) != 0 || len(p2.problems) != 1 {
+		t.Fatalf("did not report persistent registry error on final pass: pending=%d problems=%v", len(p2.pending), p2.problems)
+	}
+}
+
+func TestAssignConflictRetriesOnlyChangedItems(t *testing.T) {
+	a, _, p := mock(t)
+	dir := filepath.Join(a.home, "space/demo")
+	path := filepath.Join(dir, taskFile)
+	put(t, path, `{"tasks":[`+
+		`{"id":"00000001","prompt":"first","cron":"30 12 * * *","recurring":true,"permanent":true,"createdBySessionId":"original"},`+
+		`{"id":"00000002","prompt":"second","cron":"30 12 * * *","recurring":true,"permanent":true,"createdBySessionId":"original"}]}`)
+	stamp, _ := fingerprint(os.Getpid())
+	put(t, filepath.Join(a.home, "t2"), fmt.Sprintf(`{"address":"t2","state":"live","pid":%d,"cwd":%q,"created_ms":%d,"labels":{"herdr.space":"cron-tasks","cron-up":"00000002"},"status":{"state":"idle","app":"claude-code"}}`, os.Getpid(), dir, p.now.UnixMilli()))
+	w := sample(t, dir)
+	e1 := &entry{Pid: os.Getpid(), Address: "t1", Start: stamp, Started: p.now.Unix()}
+	e2 := &entry{Pid: os.Getpid(), Address: "t2", Start: stamp, Started: p.now.Unix()}
+	p.pending = []pending{{w, w.tasks[0], e1}, {w, w.tasks[1], e2}}
+	put(t, path, strings.Replace(read(t, path), `"prompt":"first"`, `"prompt":"edited"`, 1))
+
+	conflicts := 1
+	p.save = func(fresh *workspace) error {
+		if conflicts > 0 {
+			conflicts--
+			put(t, path, strings.Replace(read(t, path), "[", `[{"id":"00000003","prompt":"concurrent","cron":"0 0 * * *","lastFiredAt":999},`, 1))
+		}
+		return fresh.save()
+	}
+	reg := map[int][]session{os.Getpid(): {{Pid: os.Getppid(), SessionID: "ready", Cwd: dir, Start: "stamp"}}}
+	p.bind(reg, nil, false)
+	if len(p.pending) != 1 || p.pending[0].t.ID != "00000002" || len(p.problems) != 1 {
+		t.Fatalf("unexpected state after conflict retry: pending=%d problems=%v", len(p.pending), p.problems)
+	}
+	p.bind(reg, nil, false)
+	if len(p.pending) != 0 || len(p.problems) != 1 {
+		t.Fatalf("retry did not settle cleanly without duplicate warnings: pending=%d problems=%v", len(p.pending), p.problems)
+	}
+	tasks := sample(t, dir).tasks
+	if len(tasks) != 3 || tasks[0].ID != "00000003" || tasks[1].CreatedBySessionID != "original" || tasks[2].CreatedBySessionID != "ready" {
+		t.Fatalf("unexpected tasks after conflict retry: %+v", tasks)
+	}
+
+	// On the final pass, errConflict is reported instead of re-queued.
+	_, w2, p2 := mock(t)
+	p2.workspace(w2)
+	path2 := filepath.Join(w2.dir, taskFile)
+	p2.save = func(fresh *workspace) error {
+		put(t, path2, strings.Replace(read(t, path2), "[", `[{"id":"00000003","prompt":"concurrent","cron":"0 0 * * *"},`, 1))
+		return fresh.save()
+	}
+	p2.bind(map[int][]session{os.Getpid(): {{Pid: os.Getppid(), SessionID: "ready", Cwd: w2.dir, Start: "stamp"}}}, nil, true)
+	if len(p2.pending) != 0 || len(p2.problems) != 1 || !errors.Is(p2.problems[0], errConflict) {
+		t.Fatalf("final pass did not report errConflict: pending=%d problems=%v", len(p2.pending), p2.problems)
 	}
 }
 
@@ -321,7 +437,7 @@ func TestMissingRegistryDoesNotRetireAnIdleConversation(t *testing.T) {
 			path := filepath.Join(a.home, "t1")
 			put(t, path, strings.Replace(read(t, path), "idle", status, 1))
 			p.now = p.now.Add(grace)
-			p.bind(map[int][]session{os.Getpid(): nil})
+			p.bind(map[int][]session{os.Getpid(): nil}, nil, true)
 			if strings.Contains(read(t, filepath.Join(a.home, "calls")), "kill") {
 				t.Fatal("closed a conversation without identity evidence")
 			}

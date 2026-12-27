@@ -17,6 +17,8 @@ import (
 
 const taskFile = ".claude/scheduled_tasks.json"
 
+var errConflict = errors.New("任务已被其他进程更新，放弃本次写入")
+
 type task struct {
 	ID                                   string
 	Cron                                 string
@@ -243,7 +245,7 @@ func (w *workspace) save() error {
 			return err
 		}
 		if !bytes.Equal(w.original, current) {
-			return errors.New("任务已被其他进程更新，放弃本次写入")
+			return errConflict
 		}
 		return nil
 	})

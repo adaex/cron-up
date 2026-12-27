@@ -151,6 +151,24 @@ func (t terminal) shell() bool {
 	return t.Status.State == "" && t.Status.App == "" && t.Foreground.Pid == t.Pid && t.Foreground.Name == "zsh"
 }
 
+// True when the originally registered Claude conversation has ended or switched
+// to another session ID, leaving the terminal owned by whatever the user runs next.
+func (p *patrol) detached(e *entry) bool {
+	if e.SessionID == "" || e.ClaudePid < 2 {
+		return false
+	}
+	if errors.Is(syscall.Kill(e.ClaudePid, 0), syscall.ESRCH) {
+		return true
+	}
+	if e.ClaudeStart != "" {
+		if stamp, err := fingerprint(e.ClaudePid); err == nil && !sameStart(stamp, e.ClaudeStart) {
+			return true
+		}
+	}
+	s, err := readSession(p.home, e.ClaudePid)
+	return err == nil && s.SessionID != e.SessionID
+}
+
 // A shell can outlive Claude. Never close a replacement conversation in the same terminal.
 func (p *patrol) stop(e *entry, dir, id string, stalled bool) error {
 	t, err := p.h.check(e, dir, id)
@@ -288,6 +306,14 @@ func processes() (map[int]process, error) {
 	return table, nil
 }
 
+func sameStart(stamp, recorded string) bool {
+	if recorded == stamp {
+		return true
+	}
+	when, err := time.ParseInLocation(time.ANSIC, stamp, time.Local)
+	return err == nil && recorded == when.UTC().Format(time.ANSIC)
+}
+
 // The registry stamp belongs to Claude, not the root shell. Claude may use UTC.
 func readSession(home string, pid int) (session, error) {
 	var s session
@@ -302,8 +328,7 @@ func readSession(home string, pid int) (session, error) {
 	if err != nil {
 		return s, err
 	}
-	when, err := time.ParseInLocation(time.ANSIC, stamp, time.Local)
-	if s.Start != stamp && (err != nil || s.Start != when.UTC().Format(time.ANSIC)) {
+	if !sameStart(stamp, s.Start) {
 		return s, fmt.Errorf("Claude 启动时间不符，PID %d", pid)
 	}
 	s.Cwd = canonical(s.Cwd)
@@ -312,12 +337,13 @@ func readSession(home string, pid int) (session, error) {
 
 // Follow only descendants of shells awaiting registration. Unrelated Claude
 // processes need neither a registry read nor another ps call.
-func (p *patrol) registrations() (map[int][]session, error) {
+func (p *patrol) registrations() (map[int][]session, map[int]error, error) {
 	table, err := processes()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	byRoot := map[int][]session{}
+	errs := map[int]error{}
 	for _, v := range p.pending {
 		byRoot[v.e.Pid] = nil
 	}
@@ -332,7 +358,7 @@ func (p *patrol) registrations() (map[int][]session, error) {
 				if err == nil {
 					byRoot[ancestor] = append(byRoot[ancestor], s)
 				} else if !os.IsNotExist(err) {
-					p.warn(err)
+					errs[ancestor] = err
 					delete(byRoot, ancestor)
 				}
 				break
@@ -340,5 +366,5 @@ func (p *patrol) registrations() (map[int][]session, error) {
 			ancestor = table[ancestor].parent
 		}
 	}
-	return byRoot, nil
+	return byRoot, errs, nil
 }

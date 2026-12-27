@@ -68,4 +68,28 @@ func TestLaunchAgentIdentity(t *testing.T) {
 	if a.ownsAgent(strings.Replace(status, "program = ", "other = ", 1)) {
 		t.Fatal("matched an argument instead of the executable")
 	}
+	want := a.agent()
+	if strings.Contains(string(want), "StandardOutPath") {
+		t.Fatal("unexpected stdout redirect in plist")
+	}
+	if a.sameAgent(status, want) {
+		t.Fatal("matched missing plist")
+	}
+	put(t, a.plist, strings.Replace(string(want), "</dict>", "<key>StandardOutPath</key><string>/tmp/out</string></dict>", 1))
+	if a.sameAgent(status, want) {
+		t.Fatal("skipped stale plist update")
+	}
+	put(t, a.plist, string(want))
+	if !a.sameAgent(status, want) {
+		t.Fatal("reloaded identical plist")
+	}
+	if a.sameAgent(strings.Replace(status, "300", "600", 1), want) {
+		t.Fatal("ignored interval mismatch")
+	}
+	if a.sameAgent(strings.Replace(status, "run interval = ", "other run interval = ", 1), want) {
+		t.Fatal("matched substring interval line")
+	}
+	if a.sameAgent(strings.Replace(status, "}", "\tstdout path = /tmp/out\n}", 1), want) {
+		t.Fatal("ignored stale stdout path in loaded agent")
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -90,7 +91,7 @@ func TestMaintenance(t *testing.T) {
 		}
 	}
 	put(t, path, single)
-	if w.save() == nil || read(t, path) != single {
+	if !errors.Is(w.save(), errConflict) || read(t, path) != single {
 		t.Fatal("overwrote concurrent edit")
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const label = "local.cron-up"
@@ -109,13 +110,30 @@ func (a app) agent() []byte {
 }
 func intervalLine() string { return fmt.Sprintf("run interval = %d seconds", int(interval.Seconds())) }
 func domain() string       { return fmt.Sprintf("gui/%d", os.Getuid()) }
-func (a app) ownsAgent(status string) bool {
+func hasLine(status, want string) bool {
 	for line := range strings.Lines(status) {
-		if strings.TrimSpace(line) == "program = "+a.script {
+		if strings.TrimSpace(line) == want {
 			return true
 		}
 	}
 	return false
+}
+func (a app) ownsAgent(status string) bool {
+	return hasLine(status, "program = "+a.script)
+}
+func (a app) sameAgent(status string, want []byte) bool {
+	if !hasLine(status, intervalLine()) {
+		return false
+	}
+	if !bytes.Contains(want, []byte("StandardOutPath")) {
+		for line := range strings.Lines(status) {
+			if strings.HasPrefix(strings.TrimSpace(line), "stdout path = ") {
+				return false
+			}
+		}
+	}
+	cur, err := regular(a.plist)
+	return err == nil && bytes.Equal(cur, want)
 }
 func loaded() (string, bool) {
 	b, err := command("/bin/launchctl", "print", domain()+"/"+label)
@@ -182,22 +200,34 @@ func (a app) install(roots []string) error {
 	if err = atomic(a.script, []byte(script), 0700, nil); err != nil {
 		return err
 	}
-	if running && strings.Contains(status, intervalLine()) {
-		// The previous installation already has this exact entry point.
-		if _, err = os.Stat(a.plist); err == nil {
-			if !strings.Contains(status, "state = running") {
-				_, err = command("/bin/launchctl", "kickstart", domain()+"/"+label)
-			}
-			return err
+	want := a.agent()
+	if running && a.sameAgent(status, want) {
+		// The previous installation already has this exact agent definition.
+		if !strings.Contains(status, "state = running") {
+			_, err = command("/bin/launchctl", "kickstart", domain()+"/"+label)
 		}
-	}
-	if err = atomic(a.plist, a.agent(), 0600, nil); err != nil {
 		return err
 	}
 	if running {
 		if _, err = command("/bin/launchctl", "bootout", domain()+"/"+label); err != nil {
 			return err
 		}
+		unloaded := false
+		for range 20 {
+			if _, ok := loaded(); !ok {
+				unloaded = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !unloaded {
+			if _, ok := loaded(); ok {
+				return errors.New("旧服务尚未完全退出，请稍后重试 cron-up install")
+			}
+		}
+	}
+	if err = atomic(a.plist, want, 0600, nil); err != nil {
+		return err
 	}
 	_, err = command("/bin/launchctl", "bootstrap", domain(), a.plist)
 	return err

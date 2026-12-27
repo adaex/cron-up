@@ -92,8 +92,10 @@ func (a app) health(out io.Writer, now time.Time) {
 				msg += "，上次退出码 " + v
 			}
 		}
-		if !a.ownsAgent(status) || !strings.Contains(status, intervalLine()) {
-			msg += "，入口或间隔异常"
+		if !a.ownsAgent(status) {
+			msg += "，入口异常"
+		} else if !a.sameAgent(status, a.agent()) {
+			msg += "，配置需更新（请运行 cron-up install）"
 		}
 	}
 	b, _ := os.ReadFile(a.beat)
